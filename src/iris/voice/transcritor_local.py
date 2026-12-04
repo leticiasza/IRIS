@@ -1,0 +1,33 @@
+import numpy as np
+
+from iris.voice.transcritor import Transcritor
+
+TAXA_ESPERADA = 16000
+
+
+def para_float32(audio: np.ndarray) -> np.ndarray:
+    """Converte o áudio do microfone (int16) para o formato do Whisper (float32, de -1 a 1)."""
+    return audio.reshape(-1).astype(np.float32) / 32768.0
+
+
+class TranscritorLocal(Transcritor):
+    """Reconhecimento de fala que roda no próprio computador, sem internet e sem cota."""
+
+    def __init__(self, nome_modelo: str = "small", idioma: str = "pt") -> None:
+        # Importado aqui para que o resto do projeto (e os testes) não carregue
+        # a biblioteca pesada se ela não for usada.
+        from faster_whisper import WhisperModel
+
+        self._idioma = idioma
+        self._modelo = WhisperModel(nome_modelo, device="cpu", compute_type="int8")
+
+    def transcrever(self, audio: np.ndarray, taxa: int) -> str:
+        if taxa != TAXA_ESPERADA:
+            raise ValueError(f"O Whisper espera {TAXA_ESPERADA} Hz, mas recebeu {taxa} Hz.")
+        segmentos, _ = self._modelo.transcribe(
+            para_float32(audio),
+            language=self._idioma,
+            beam_size=1,       # mais rápido, com perda mínima de precisão
+            vad_filter=True,   # ignora trechos de silêncio, o que evita o Whisper "inventar" falas
+        )
+        return " ".join(segmento.text.strip() for segmento in segmentos).strip()

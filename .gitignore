@@ -1,0 +1,19 @@
+# Ambiente virtual
+.venv/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Segredos e configuração local
+.env
+
+# Dados pessoais, memória e logs locais
+data/*
+!data/.gitkeep
+
+# Editor e sistema
+.vscode/
+.DS_Store
+Thumbs.db
