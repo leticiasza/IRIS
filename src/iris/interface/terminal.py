@@ -183,8 +183,15 @@ def executar(
                 print(f"[voz {'ligada' if voz_ligada else 'desligada'}]\n")
             continue
         if entrada.lower() == "/ver" or entrada.lower().startswith("/ver "):
-            descricao = _ver(entrada[len("/ver"):], descritor, avisar)
-            if descricao:
+            argumento = entrada[len("/ver"):]
+            descricao = _ver(argumento, descritor, avisar)
+            if descricao.strip():
+                descricao = descricao.strip()
+                _, pergunta = _separar_caminho_e_pergunta(argumento)
+                try:
+                    modelo.registrar_contexto_visual(pergunta or "Descreva a imagem.", descricao)
+                except Exception as erro:
+                    print(f"[aviso: não consegui registrar o contexto da imagem] {mensagem_curta(erro)}\n")
                 print(f"{nome}: {descricao}\n")
                 _falar(falante, voz_ligada, descricao)
             continue

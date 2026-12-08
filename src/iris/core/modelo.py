@@ -9,6 +9,10 @@ class ModeloIA(ABC):
         """Recebe uma mensagem do usuário e devolve a resposta."""
 
     @abstractmethod
+    def registrar_contexto_visual(self, pergunta: str, descricao: str) -> None:
+        """Registra localmente a pergunta e descrição da foto no histórico."""
+
+    @abstractmethod
     def reiniciar(self) -> None:
         """Apaga o histórico da conversa atual, mantendo as instruções."""
 

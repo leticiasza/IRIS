@@ -49,6 +49,21 @@ class ModeloGemini(ModeloIA):
         resposta = com_reserva(enviar, ordem)
         return (resposta.text or "").strip()
 
+    def registrar_contexto_visual(self, pergunta: str, descricao: str) -> None:
+        self._chat.record_history(
+            user_input=types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=f"Pedido sobre a foto mais recente: {pergunta}")],
+            ),
+            model_output=[
+                types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text=f"Descrição da foto mais recente: {descricao}")],
+                )
+            ],
+            is_valid=True,
+        )
+
     def reiniciar(self) -> None:
         self._chat = self._criar_chat(self._ativo)
 
