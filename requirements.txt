@@ -53,3 +53,7 @@ typing_extensions==4.16.0
 ultralytics==8.4.230
 urllib3==2.8.0
 websockets==17.4
+fastapi==0.115.12
+starlette==0.46.2
+uvicorn==0.56.0
+python-multipart==0.0.34

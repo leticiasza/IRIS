@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -27,6 +27,7 @@ class Config:
     silencio_final_segundos: float = float(os.getenv("IRIS_SILENCIO_FINAL", "1.0"))
     espera_fala_segundos: float = float(os.getenv("IRIS_ESPERA_FALA", "6"))
     fala_maxima_segundos: float = float(os.getenv("IRIS_FALA_MAXIMA", "15"))
+    api_token: str = field(default_factory=lambda: os.getenv("IRIS_API_TOKEN", ""), repr=False)
 
     def modelos(self) -> list[str]:
         """Principal primeiro, reserva depois, sem repetir nem aceitar vazio."""
