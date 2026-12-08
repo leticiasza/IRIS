@@ -28,6 +28,14 @@ class TranscritorLocal(Transcritor):
             para_float32(audio),
             language=self._idioma,
             beam_size=1,       # mais rápido, com perda mínima de precisão
+            initial_prompt="Íris",
             vad_filter=True,   # ignora trechos de silêncio, o que evita o Whisper "inventar" falas
+            vad_parameters={"min_speech_duration_ms": 100},
+            no_speech_threshold=0.6,
+            condition_on_previous_text=False,
         )
-        return " ".join(segmento.text.strip() for segmento in segmentos).strip()
+        return " ".join(
+            segmento.text.strip()
+            for segmento in segmentos
+            if segmento.no_speech_prob <= 0.6 and segmento.text.strip()
+        ).strip()
