@@ -6,7 +6,8 @@ from iris.core.modelo import ModeloIA
 from iris.core.personalidade import montar_instrucao
 from iris.memory.repositorio import RepositorioMemoria
 from iris.vision.descritor import Descritor
-from iris.vision.imagem import ImagemError, preparar_para_envio
+from iris.vision.detector_objetos import DetectorObjetos
+from iris.vision.imagem import ImagemError, carregar_imagem, preparar_para_envio
 from iris.voice.falante import Falante
 from iris.voice.microfone import TAXA_AMOSTRAGEM, ParametrosEscuta, gravar_ate_silencio
 from iris.voice.transcritor import Transcritor
@@ -117,6 +118,29 @@ def _ver(argumento: str, descritor: Descritor | None, avisar) -> str:
     return resposta
 
 
+def _objetos(argumento: str, detector: DetectorObjetos | None, avisar) -> str:
+    """Detecta objetos localmente na imagem indicada."""
+    if detector is None:
+        avisar("Detecção local de objetos indisponível nesta sessão.")
+        return ""
+    caminho, _ = _separar_caminho_e_pergunta(argumento)
+    if not caminho:
+        print('[uso] /objetos "C:\\caminho\\foto.jpg"\n')
+        return ""
+    try:
+        imagem = carregar_imagem(Path(caminho))
+    except ImagemError as erro:
+        avisar(str(erro))
+        return ""
+    if not detector.carregado:
+        print("[carregando modelo local de objetos; na primeira vez pode levar um pouco...]")
+    try:
+        return detector.detectar(imagem)
+    except Exception as erro:
+        avisar(str(erro))
+        return ""
+
+
 def _falar(falante: Falante | None, ativo: bool, texto: str) -> None:
     if falante is None or not ativo:
         return
@@ -132,6 +156,7 @@ def executar(
     falante: Falante | None = None,
     transcritor: Transcritor | None = None,
     descritor: Descritor | None = None,
+    detector_objetos: DetectorObjetos | None = None,
     nome: str = "IRIS",
     escuta: ParametrosEscuta | None = None,
     debug: bool = False,
@@ -148,7 +173,7 @@ def executar(
     if transcritor is not None:
         ajuda += " ou aperte Enter para falar"
     print(f"{nome} pronta. {ajuda}.")
-    print("Comandos: 'sair', '/novo', '/mudo', '/ver <foto>', '/lembrar <texto>', '/memorias', '/esquecer <n|tudo>'.\n")
+    print("Comandos: 'sair', '/novo', '/mudo', '/ver <foto>', '/objetos <foto>', '/lembrar <texto>', '/memorias', '/esquecer <n|tudo>'.\n")
 
     while True:
         try:
@@ -194,6 +219,12 @@ def executar(
                     print(f"[aviso: não consegui registrar o contexto da imagem] {mensagem_curta(erro)}\n")
                 print(f"{nome}: {descricao}\n")
                 _falar(falante, voz_ligada, descricao)
+            continue
+        if entrada.lower() == "/objetos" or entrada.lower().startswith("/objetos "):
+            objetos = _objetos(entrada[len("/objetos"):], detector_objetos, avisar)
+            if objetos:
+                print(f"{nome}: {objetos}\n")
+                _falar(falante, voz_ligada, objetos)
             continue
         if _comando_memoria(entrada, repositorio):
             try:

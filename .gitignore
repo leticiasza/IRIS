@@ -5,6 +5,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+*.pt
 
 # Segredos e configuração local
 .env
@@ -17,3 +18,5 @@ data/*
 .vscode/
 .DS_Store
 Thumbs.db
+
+*.egg-info/

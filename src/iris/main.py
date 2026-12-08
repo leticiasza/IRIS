@@ -4,6 +4,7 @@ from iris.core.personalidade import montar_instrucao
 from iris.interface import terminal
 from iris.memory.repositorio import RepositorioMemoria
 from iris.vision.descritor_gemini import DescritorGemini
+from iris.vision.ultralytics_detector import UltralyticsDetectorObjetos
 from iris.voice.microfone import ParametrosEscuta
 from iris.voice.pyttsx import FalantePyttsx3
 from iris.voice.transcritor import Transcritor, TranscritorComReserva
@@ -68,6 +69,8 @@ def main() -> None:
     except Exception as erro:
         print(f"[aviso] Visão indisponível: {erro}")
 
+    detector_objetos = UltralyticsDetectorObjetos()
+
     escuta = ParametrosEscuta(
         limiar=cfg.nivel_minimo_mic,
         silencio_final=cfg.silencio_final_segundos,
@@ -81,6 +84,7 @@ def main() -> None:
         falante=falante,
         transcritor=transcritor,
         descritor=descritor,
+        detector_objetos=detector_objetos,
         nome=cfg.nome,
         escuta=escuta,
         debug=cfg.modo_debug,

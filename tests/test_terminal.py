@@ -1,3 +1,5 @@
+import numpy as np
+
 from iris.interface import terminal
 from iris.interface.terminal import _comando_memoria
 
@@ -132,3 +134,39 @@ def test_falha_ao_registrar_nao_impede_mostrar_e_falar(monkeypatch, repo, capsys
 
     assert "Uma caneca azul." in capsys.readouterr().out
     assert falante.textos == ["Uma caneca azul."]
+
+
+def test_falha_de_download_dos_objetos_informa_e_permite_nova_tentativa(monkeypatch, repo, capsys):
+    class _Detector:
+        carregado = False
+
+        def __init__(self):
+            self.tentativas = 0
+
+        def detectar(self, _imagem):
+            self.tentativas += 1
+            if self.tentativas == 1:
+                raise RuntimeError("Não consegui carregar o modelo YOLO26 nano. Tente novamente.")
+            return "1 pessoa, no centro."
+
+    class _Modelo:
+        def responder(self, _texto):
+            return "resposta"
+
+        def reiniciar(self):
+            pass
+
+        def atualizar_instrucao(self, _instrucao):
+            pass
+
+    detector = _Detector()
+    entradas = iter(["/objetos foto.jpg", "/objetos foto.jpg", "sair"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(entradas))
+    monkeypatch.setattr(terminal, "carregar_imagem", lambda _caminho: np.zeros((10, 10, 3), dtype=np.uint8))
+
+    terminal.executar(_Modelo(), repo, detector_objetos=detector)
+
+    saida = capsys.readouterr().out
+    assert "Não consegui carregar o modelo YOLO26 nano" in saida
+    assert "1 pessoa, no centro." in saida
+    assert detector.tentativas == 2

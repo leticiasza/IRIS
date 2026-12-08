@@ -23,7 +23,6 @@ httpx2==2.17.0
 huggingface_hub==2.5.0
 idna==3.20
 iniconfig==2.3.1
--e git+https://github.com/shigusta/IRIS.git@a4f5d800c58f1cf8ec5174b9363227d72f6231da#egg=iris
 numpy==2.5.5
 onnxruntime==1.32.0
 opencv-python==5.1.0.95
@@ -51,5 +50,6 @@ tqdm==4.70.1
 truststore==0.10.5
 typing-inspection==0.4.5
 typing_extensions==4.16.0
+ultralytics==8.4.230
 urllib3==2.8.0
 websockets==17.4
