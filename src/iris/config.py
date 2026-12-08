@@ -23,7 +23,7 @@ class Config:
     voz_velocidade: int = int(os.getenv("IRIS_VOZ_VELOCIDADE", "180"))
     transcricao: str = os.getenv("IRIS_TRANSCRICAO", "local")
     modelo_whisper: str = os.getenv("IRIS_WHISPER_MODELO", "small")
-    nivel_minimo_mic: int = int(os.getenv("IRIS_NIVEL_MINIMO", "100"))
+    nivel_minimo_mic: int = int(os.getenv("IRIS_NIVEL_MINIMO", "300"))
     silencio_final_segundos: float = float(os.getenv("IRIS_SILENCIO_FINAL", "1.0"))
     espera_fala_segundos: float = float(os.getenv("IRIS_ESPERA_FALA", "6"))
     fala_maxima_segundos: float = float(os.getenv("IRIS_FALA_MAXIMA", "15"))

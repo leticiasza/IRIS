@@ -1,4 +1,6 @@
 import io
+import queue
+import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +13,7 @@ TAXA_AMOSTRAGEM = 16000  # 16 kHz, padrão para reconhecimento de fala
 CONTINUAR = "continuar"
 FIM = "fim"
 DESISTIR = "desistir"
+TEMPO_ESPERA_AUDIO = 2.0
 
 
 def gravar(segundos: float, taxa: int = TAXA_AMOSTRAGEM) -> np.ndarray:
@@ -46,10 +49,15 @@ def para_wav_bytes(audio: np.ndarray, taxa: int = TAXA_AMOSTRAGEM) -> bytes:
 
 @dataclass(frozen=True)
 class ParametrosEscuta:
-    limiar: float = 100.0         # volume mínimo para contar como fala
+    limiar: float = 300.0         # piso do volume mínimo para contar como fala
     silencio_final: float = 1.0   # segundos de silêncio, depois de falar, para encerrar
     espera_maxima: float = 6.0    # segundos esperando a pessoa começar a falar
     duracao_maxima: float = 15.0  # tempo máximo total de gravação
+
+    def __post_init__(self) -> None:
+        for nome in ("limiar", "silencio_final", "espera_maxima", "duracao_maxima"):
+            if getattr(self, nome) <= 0:
+                raise ValueError(f"{nome} deve ser maior que zero")
 
 
 class DetectorDeFala:
@@ -107,31 +115,76 @@ def gravar_ate_silencio(
     taxa: int = TAXA_AMOSTRAGEM,
     duracao_bloco: float = 0.1,
     sinais: bool = True,
-) -> np.ndarray:
-    """Grava até a pessoa terminar de falar. Devolve áudio vazio se ninguém falou."""
-    detector = DetectorDeFala(
-        parametros.limiar,
-        duracao_bloco,
-        parametros.silencio_final,
-        parametros.espera_maxima,
-        parametros.duracao_maxima,
-    )
+) -> tuple[np.ndarray, float, float]:
+    """Calibra o ruído e grava até o fim da fala; retorna áudio, ruído e limiar."""
+    if taxa <= 0:
+        raise ValueError("taxa deve ser maior que zero")
+    if duracao_bloco <= 0:
+        raise ValueError("duracao_bloco deve ser maior que zero")
+    if parametros.limiar <= 0:
+        raise ValueError("limiar deve ser maior que zero")
+
     tamanho = int(taxa * duracao_bloco)
-    blocos = []
-    if sinais:
-        bip(880)
-    with sd.InputStream(samplerate=taxa, channels=1, dtype="int16", blocksize=tamanho) as fluxo:
+    if tamanho <= 0:
+        raise ValueError("taxa e duracao_bloco devem gerar blocos com pelo menos uma amostra")
+    blocos_calibracao = max(1, round(0.5 / duracao_bloco))
+    blocos: list[np.ndarray] = []
+    fila: queue.Queue[np.ndarray] = queue.Queue()
+    descartar = threading.Event()
+    trava_fila = threading.Lock()
+
+    def callback(dados, _quadros, _tempo, _status) -> None:
+        with trava_fila:
+            if not descartar.is_set():
+                fila.put(dados.copy())
+
+    with sd.InputStream(
+        samplerate=taxa, channels=1, dtype="int16", blocksize=tamanho, callback=callback
+    ):
+        try:
+            niveis_ruido = [nivel(fila.get(timeout=TEMPO_ESPERA_AUDIO)) for _ in range(blocos_calibracao)]
+        except queue.Empty as erro:
+            raise RuntimeError("Não chegou áudio do microfone em até 2 segundos. Verifique o microfone e tente novamente.") from erro
+        ruido = float(np.median(niveis_ruido))
+        limiar = max(parametros.limiar, min(1500.0, ruido * 3))
+
+        # O callback descarta os quadros enquanto o bipe toca, sem descartar
+        # os primeiros quadros capturados depois que ele termina.
+        with trava_fila:
+            fila.queue.clear()
+            descartar.set()
+        if sinais:
+            bip(880)
+        with trava_fila:
+            fila.queue.clear()
+            descartar.clear()
+
+        if sinais:
+            try:
+                fila.get(timeout=TEMPO_ESPERA_AUDIO)  # Descarta o final do bipe.
+            except queue.Empty as erro:
+                raise RuntimeError("Não chegou áudio do microfone em até 2 segundos. Verifique o microfone e tente novamente.") from erro
+
+        detector = DetectorDeFala(
+            limiar,
+            duracao_bloco,
+            parametros.silencio_final,
+            parametros.espera_maxima,
+            parametros.duracao_maxima,
+        )
         while True:
-            dados, _ = fluxo.read(tamanho)
-            blocos.append(dados.copy())
+            try:
+                dados = fila.get(timeout=TEMPO_ESPERA_AUDIO)
+            except queue.Empty as erro:
+                raise RuntimeError("Não chegou áudio do microfone em até 2 segundos. Verifique o microfone e tente novamente.") from erro
+            blocos.append(dados)
             estado = detector.processar(nivel(dados))
-            if estado == FIM:
+            if estado in (FIM, DESISTIR):
+                if estado == DESISTIR:
+                    blocos = []
                 break
-            if estado == DESISTIR:
-                blocos = []
-                break
+
     if sinais:
         bip(440)
-    if not blocos:
-        return np.zeros((0, 1), dtype=np.int16)
-    return np.concatenate(blocos)
+    audio = np.concatenate(blocos) if blocos else np.zeros((0, 1), dtype=np.int16)
+    return audio, ruido, limiar

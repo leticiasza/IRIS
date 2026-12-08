@@ -83,6 +83,7 @@ def main() -> None:
         descritor=descritor,
         nome=cfg.nome,
         escuta=escuta,
+        debug=cfg.modo_debug,
     )
 
 

@@ -12,9 +12,11 @@ from iris.voice.microfone import TAXA_AMOSTRAGEM, ParametrosEscuta, gravar_ate_s
 from iris.voice.transcritor import Transcritor
 
 
-def _ouvir(transcritor: Transcritor, escuta: ParametrosEscuta) -> str:
-    print("[ouvindo... fale agora]")
-    audio = gravar_ate_silencio(escuta)
+def _ouvir(transcritor: Transcritor, escuta: ParametrosEscuta, debug: bool = False) -> str:
+    print("[aguarde o bipe para falar]")
+    audio, ruido, limiar = gravar_ate_silencio(escuta)
+    if debug:
+        print(f"[ruído: {ruido:.1f} | limiar: {limiar:.1f}]")
     if audio.size == 0:
         print("[não ouvi nada]\n")
         return ""
@@ -132,6 +134,7 @@ def executar(
     descritor: Descritor | None = None,
     nome: str = "IRIS",
     escuta: ParametrosEscuta | None = None,
+    debug: bool = False,
 ) -> None:
     escuta = escuta or ParametrosEscuta()
     voz_ligada = falante is not None
@@ -158,7 +161,7 @@ def executar(
             if transcritor is None:
                 continue
             try:
-                entrada = _ouvir(transcritor, escuta)
+                entrada = _ouvir(transcritor, escuta, debug)
             except Exception as erro:
                 avisar(mensagem_curta(erro))
                 continue
