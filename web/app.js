@@ -2,6 +2,7 @@
 
 const API_BASE = new URL("./", window.location.href);
 const TOKEN_STORAGE_KEY = "iris.api-token";
+const DEBUG_LATENCIA = new URL(window.location.href).searchParams.get("debug") === "1";
 
 const telaToken = document.querySelector("#tela-token");
 const formToken = document.querySelector("#form-token");
@@ -9,6 +10,8 @@ const tokenInput = document.querySelector("#token");
 const erroToken = document.querySelector("#erro-token");
 const conversa = document.querySelector("#conversa");
 const listaMensagens = document.querySelector("#historico");
+const areaHistorico = document.querySelector("#area-historico");
+const botaoIrFim = document.querySelector("#ir-para-fim");
 const estadoVazio = document.querySelector("#estado-vazio");
 const formMensagem = document.querySelector("#form-mensagem");
 const campoMensagem = document.querySelector("#texto-mensagem");
@@ -32,14 +35,28 @@ const videoCamera = document.querySelector("#video-camera");
 const botaoVigia = document.querySelector("#vigia-toggle");
 const estadoVigia = document.querySelector("#estado-vigia");
 const estadoVoz = document.querySelector("#estado-voz");
+const botaoMais = document.querySelector("#mais-toggle");
+const painelMais = document.querySelector("#painel-mais");
+const botaoFecharMais = document.querySelector("#fechar-mais");
+const botaoDigitar = document.querySelector("#digitar-toggle");
 
 let token = lerTokenSalvo();
 let fotoAtual = null;
 let ocupado = false;
 let falaSilenciada = false;
+let medicaoRespostaPendente = null;
 let tarefaParaTentar = null;
 let ultimoEstadoSucesso = 0;
 let escutaLigada = false;
+let estadoEscuta = "desligada";
+let versaoEscuta = 0;
+let geracaoEscuta = 0;
+let geracaoFalaIRIS = 0;
+let ultimaReaberturaMicrofone = -Infinity;
+let recuperacaoMicrofonePendente = false;
+let audioContextListener = null;
+let speechGeneration = 0;
+let speechResolverAtual = null;
 let modoCaptura = null;
 let captura = null;
 let contextoAudio = null;
@@ -58,6 +75,11 @@ let vigiaTick = null;
 let vigiaInFlight = false;
 let vigiaGeracao = 0;
 let vigiaFailures = 0;
+let vigiaRetryAt = 0;
+let vigiaFalhasAvisadas = false;
+let vigiaOculto = false;
+let vigiaRecuperandoCamera = false;
+let vigiaRecuperouCamera = false;
 let vigiaLastSuccess = 0;
 let vigiaLastTick = 0;
 let vigiaSemRespostaAvisada = false;
@@ -91,10 +113,49 @@ const WAKE_MAX_SECONDS = 8;
 const MANUAL_MAX_SECONDS = 20;
 const JANELA_COMANDO_MS = 8000;
 const VIGIA_INTERVAL_MS = 4000;
-const VIGIA_TIMEOUT_MS = 8000;
+const VIGIA_TIMEOUT_MS = 12000;
 const VIGIA_SINAL_VIDA_MS = 20000;
 const VIGIA_TIQUE_MS = 30000;
 const VIGIA_REPETICAO_MS = 10000;
+const MICROFONE_REABRIR_INTERVALO_MS = 5000;
+const FOLGA_FALA_MS = 300;
+
+function atrasoReaberturaMicrofone(agora, ultima, intervalo = MICROFONE_REABRIR_INTERVALO_MS) {
+  return Math.max(0, intervalo - (agora - ultima));
+}
+
+function criarMaquinaEscuta() {
+  const permitidas = {
+    desligada: ["preparando"],
+    preparando: ["ouvindo", "desligada", "falando"],
+    ouvindo: ["gravando_trecho", "processando", "falando", "janela_pedido", "desligada", "preparando"],
+    gravando_trecho: ["ouvindo", "processando", "falando", "janela_pedido", "desligada", "preparando"],
+    processando: ["ouvindo", "falando", "janela_pedido", "desligada", "preparando"],
+    falando: ["ouvindo", "processando", "janela_pedido", "desligada", "preparando"],
+    janela_pedido: ["gravando_trecho", "processando", "falando", "ouvindo", "desligada", "preparando"],
+  };
+  let estado = "desligada";
+  return {
+    estado: () => estado,
+    transicionar(proximo) {
+      if (proximo === estado || !permitidas[estado]?.includes(proximo)) return false;
+      estado = proximo;
+      return true;
+    },
+  };
+}
+const maquinaEscuta = criarMaquinaEscuta();
+
+function transicionarEscuta(proximo, motivo = "fluxo") {
+  if (!maquinaEscuta.transicionar(proximo)) return false;
+  const ligadaAntes = escutaLigada;
+  estadoEscuta = proximo;
+  escutaLigada = proximo !== "desligada";
+  if (ligadaAntes !== escutaLigada) geracaoEscuta++;
+  versaoEscuta++;
+  console.info("escuta", estadoEscuta, motivo);
+  return true;
+}
 
 function lerTokenSalvo() {
   try {
@@ -107,9 +168,14 @@ function lerTokenSalvo() {
 function mostrarConversa() {
   telaToken.hidden = true;
   conversa.hidden = false;
-  formMensagem.hidden = false;
+  formMensagem.hidden = true;
   controlesFala.hidden = false;
   botaoTrocarToken.hidden = false;
+  painelMais.hidden = true;
+  botaoMais.setAttribute("aria-expanded", "false");
+  botaoDigitar.setAttribute("aria-expanded", "false");
+  botaoMais.lastChild.textContent = "Mais";
+  botaoDigitar.lastChild.textContent = "Digitar";
 }
 
 function pedirToken(mensagem = "") {
@@ -117,6 +183,11 @@ function pedirToken(mensagem = "") {
   conversa.hidden = true;
   formMensagem.hidden = true;
   controlesFala.hidden = true;
+  painelMais.hidden = true;
+  botaoMais.setAttribute("aria-expanded", "false");
+  botaoDigitar.setAttribute("aria-expanded", "false");
+  botaoMais.lastChild.textContent = "Mais";
+  botaoDigitar.lastChild.textContent = "Digitar";
   botaoTrocarToken.hidden = true;
   tokenInput.value = "";
   erroToken.textContent = mensagem;
@@ -152,22 +223,36 @@ function mostrarErro(mensagem) {
 }
 
 function adicionarMensagem(tipo, conteudo) {
+  const estavaNoFim = areaHistorico.scrollHeight - areaHistorico.scrollTop - areaHistorico.clientHeight < 48;
   const item = document.createElement("li");
-  item.className = `message message--${tipo}`;
+  const alerta = tipo === "alert";
+  item.className = `message message--${alerta ? "alert" : tipo}`;
   const rotulo = document.createElement("span");
   rotulo.className = "message-label";
-  rotulo.textContent = tipo === "user" ? "Você" : "IRIS";
+  if (alerta) {
+    const icone = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    icone.setAttribute("viewBox", "0 0 24 24");
+    icone.setAttribute("aria-hidden", "true");
+    icone.setAttribute("focusable", "false");
+    const forma = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    forma.setAttribute("d", "M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0ZM12 9v4m0 4h.01");
+    icone.append(forma);
+    rotulo.append(icone, document.createTextNode("Alerta do Vigia"));
+  } else {
+    rotulo.textContent = tipo === "user" ? "Você" : "IRIS";
+  }
   const balao = document.createElement("div");
   balao.className = "message-bubble";
   balao.textContent = conteudo;
   item.append(rotulo, balao);
   listaMensagens.append(item);
   estadoVazio.hidden = true;
-  const movimentoReduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  requestAnimationFrame(() => item.scrollIntoView({
-    block: "nearest",
-    behavior: movimentoReduzido ? "auto" : "smooth",
-  }));
+  if (estavaNoFim) {
+    botaoIrFim.hidden = true;
+    requestAnimationFrame(() => areaHistorico.scrollTo({ top: areaHistorico.scrollHeight, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }));
+  } else {
+    botaoIrFim.hidden = false;
+  }
 }
 
 function desativarAcoes(desativar) {
@@ -185,6 +270,9 @@ function desativarAcoes(desativar) {
 function requisitar(caminho, corpo, aoTerminarEnvio, timeoutMs = 120000) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    const inicioPedido = tempoAgora();
+    medicaoRespostaPendente = null;
+    let latenciaRegistrada = false;
     xhr.open("POST", new URL(caminho, API_BASE).href);
     xhr.setRequestHeader("Authorization", `Bearer ${token}`);
     if (typeof corpo === "string") xhr.setRequestHeader("Content-Type", "application/json");
@@ -195,44 +283,101 @@ function requisitar(caminho, corpo, aoTerminarEnvio, timeoutMs = 120000) {
       envioAnunciado = true;
       aoTerminarEnvio();
     };
+    const registrarLatencia = (sucesso) => {
+      if (!DEBUG_LATENCIA || latenciaRegistrada) return;
+      latenciaRegistrada = true;
+      const fim = tempoAgora();
+      let totalServidor = null;
+      try {
+        const cabecalho = xhr.getResponseHeader("Server-Timing") || "";
+        const total = cabecalho.match(/(?:^|,\s*)total;dur=([\d.]+)/i);
+        if (total) totalServidor = Number(total[1]);
+      } catch { /* sem cabeçalho acessível */ }
+      const totalCliente = fim - inicioPedido;
+      const transporte = totalServidor === null ? null : Math.max(0, totalCliente - totalServidor);
+      console.debug("IRIS latência", {
+        pedido_ms: Number(totalCliente.toFixed(2)),
+        servidor_ms: totalServidor === null ? null : Number(totalServidor.toFixed(2)),
+        rede_tunel_ms: transporte === null ? null : Number(transporte.toFixed(2)),
+      });
+      if (sucesso) medicaoRespostaPendente = { inicio: inicioPedido, recebido: fim };
+    };
     xhr.upload.addEventListener("load", anunciarPensamento);
     xhr.addEventListener("readystatechange", () => {
       if (xhr.readyState !== XMLHttpRequest.DONE) return;
       anunciarPensamento();
+      registrarLatencia(xhr.status >= 200 && xhr.status < 300);
       if (xhr.status === 0) {
-        reject(new Error("Não consegui conectar à IRIS. Verifique a conexão e tente novamente."));
+        reject(Object.assign(new Error("Não consegui conectar à IRIS. Verifique a conexão e tente novamente."), { motivo: "rede" }));
         return;
       }
       let dados = {};
       try {
         dados = JSON.parse(xhr.responseText || "{}");
       } catch {
-        reject(new Error("A API devolveu uma resposta inválida."));
+        reject(Object.assign(new Error("A API devolveu uma resposta inválida."), { motivo: "invalido" }));
         return;
       }
       if (xhr.status === 401) {
-        reject(Object.assign(new Error("Token inválido."), { status: 401 }));
+        reject(Object.assign(new Error("Token inválido."), { status: 401, motivo: "erro" }));
       } else if (xhr.status < 200 || xhr.status >= 300) {
-        reject(new Error(typeof dados.erro === "string" ? dados.erro : "Não consegui concluir. Tente novamente."));
+        reject(Object.assign(new Error("Não consegui concluir. Tente novamente."), { motivo: "erro" }));
       } else {
         resolve(dados);
       }
     });
-    xhr.addEventListener("error", () => reject(new Error("Não consegui conectar à IRIS. Verifique a conexão e tente novamente.")));
-    xhr.addEventListener("timeout", () => reject(new Error("A conexão demorou demais. Tente novamente.")));
+    xhr.addEventListener("error", () => { registrarLatencia(false); reject(Object.assign(new Error("Não consegui conectar à IRIS. Verifique a conexão e tente novamente."), { motivo: "rede" })); });
+    xhr.addEventListener("timeout", () => { registrarLatencia(false); reject(Object.assign(new Error("A conexão demorou demais. Tente novamente."), { motivo: "timeout" })); });
     xhr.timeout = timeoutMs;
     xhr.send(corpo);
   });
 }
 
+function tempoAgora() {
+  return window.performance?.now ? window.performance.now() : Date.now();
+}
+
 function falar(texto, forcarSilencio = false) {
   if ((falaSilenciada && !forcarSilencio) || !("speechSynthesis" in window)) return Promise.resolve();
+  speechGeneration++;
+  const geracao = speechGeneration;
+  if (speechResolverAtual) speechResolverAtual();
   window.speechSynthesis.cancel();
   const fala = new SpeechSynthesisUtterance(texto);
   fala.lang = "pt-BR";
   return new Promise((resolver) => {
-    fala.onend = resolver;
-    fala.onerror = resolver;
+    let finalizada = false;
+    let timerSeguranca = null;
+    const finalizar = (motivo) => {
+      if (finalizada || geracao !== speechGeneration) return;
+      finalizada = true;
+      if (timerSeguranca) window.clearTimeout(timerSeguranca);
+      console.info("escuta_fala", motivo);
+      window.setTimeout(() => {
+        if (geracao === speechGeneration && speechResolverAtual === concluir) speechResolverAtual = null;
+        resolver();
+      }, FOLGA_FALA_MS);
+    };
+    const concluir = () => finalizar("fim_seguro");
+    speechResolverAtual = () => {
+      if (finalizada) return;
+      finalizada = true;
+      if (timerSeguranca) window.clearTimeout(timerSeguranca);
+      resolver();
+    };
+    fala.onend = () => finalizar("ended");
+    fala.onerror = () => finalizar("erro_sintese");
+    fala.onstart = () => {
+      if (!DEBUG_LATENCIA || !medicaoRespostaPendente) return;
+      const inicioFala = tempoAgora();
+      if (inicioFala - medicaoRespostaPendente.recebido > 30000) {
+        medicaoRespostaPendente = null;
+        return;
+      }
+      console.debug("IRIS latência até fala", { fala_inicio_ms: Number((inicioFala - medicaoRespostaPendente.inicio).toFixed(2)) });
+      medicaoRespostaPendente = null;
+    };
+    timerSeguranca = window.setTimeout(() => { window.speechSynthesis.cancel(); finalizar("timeout"); }, Math.min(60000, Math.max(12000, texto.length * 180)));
     window.speechSynthesis.speak(fala);
   });
 }
@@ -253,15 +398,56 @@ function atualizarBotoesVoz() {
   botaoFalar.lastChild.textContent = modoCaptura === "manual" ? "Parar gravação" : "Falar";
   botaoFalar.disabled = voiceStarting || vigiaStarting || voiceRequestInFlight || ocupado || vigiaAlertaFalando;
   botaoEscuta.setAttribute("aria-pressed", String(escutaLigada));
-  botaoEscuta.lastChild.textContent = escutaLigada ? "Escuta: desligar" : "Escuta: ligar";
+  botaoEscuta.lastChild.textContent = escutaLigada ? "Escuta: ligada" : "Escuta: desligada";
   botaoEscuta.disabled = voiceStarting || vigiaStarting || vigiaAlertaFalando || modoCaptura === "manual" || (voiceRequestInFlight && !escutaLigada) || (ocupado && !escutaLigada);
   botaoCamera.setAttribute("aria-pressed", String(Boolean(fluxoCamera)));
   const cameraAutomatica = cameraUsos.has("escuta") || cameraUsos.has("vigia");
   botaoCamera.lastChild.textContent = fluxoCamera ? (cameraAutomatica ? "Câmera em uso" : "Câmera: desligar") : "Câmera: ligar";
   botaoCamera.disabled = Boolean(cameraPendente) || Boolean(fluxoCamera && cameraAutomatica);
   botaoVigia.setAttribute("aria-pressed", String(vigiaLigado));
-  botaoVigia.lastChild.textContent = vigiaLigado || vigiaStarting ? "Vigia: desligar" : "Vigia: ligar";
+  botaoVigia.lastChild.textContent = vigiaLigado || vigiaStarting ? "Vigia: ligado" : "Vigia: desligado";
   botaoVigia.disabled = vigiaStarting;
+}
+
+function atualizarAlturaVisivel() {
+  const altura = window.visualViewport?.height || window.innerHeight;
+  document.documentElement.style.setProperty("--viewport-height", `${altura}px`);
+  if (window.scrollY !== 0) window.scrollTo(0, 0);
+}
+
+function fecharPainelMais(devolverFoco = true) {
+  painelMais.hidden = true;
+  botaoMais.setAttribute("aria-expanded", "false");
+  botaoMais.lastChild.textContent = "Mais";
+  if (devolverFoco) botaoMais.focus();
+}
+
+function alternarPainelMais() {
+  if (!painelMais.hidden) {
+    fecharPainelMais();
+    return;
+  }
+  formMensagem.hidden = true;
+  botaoDigitar.setAttribute("aria-expanded", "false");
+  painelMais.hidden = false;
+  botaoMais.setAttribute("aria-expanded", "true");
+  botaoMais.lastChild.textContent = "Fechar Mais";
+  requestAnimationFrame(() => campoFoto.focus());
+}
+
+function alternarDigitar() {
+  if (!formMensagem.hidden) {
+    formMensagem.hidden = true;
+    botaoDigitar.setAttribute("aria-expanded", "false");
+    botaoDigitar.lastChild.textContent = "Digitar";
+    botaoDigitar.focus();
+    return;
+  }
+  fecharPainelMais(false);
+  formMensagem.hidden = false;
+  botaoDigitar.setAttribute("aria-expanded", "true");
+  botaoDigitar.lastChild.textContent = "Fechar digitação";
+  requestAnimationFrame(() => campoMensagem.focus());
 }
 
 function estadoDaCamera(mensagem, erro = false) {
@@ -321,6 +507,14 @@ async function ligarCamera(uso = "manual") {
         return false;
       }
       fluxoCamera = fluxo;
+      for (const faixa of fluxo.getVideoTracks()) {
+        faixa.addEventListener("ended", () => {
+          if (fluxoCamera !== fluxo) return;
+          pararCamera(null, true, true);
+          if (vigiaLigado) void recuperarCameraVigia();
+          else void restaurarUsosCamera();
+        }, { once: true });
+      }
       videoCamera.muted = true;
       videoCamera.playsInline = true;
       videoCamera.srcObject = fluxo;
@@ -329,7 +523,8 @@ async function ligarCamera(uso = "manual") {
       estadoDaCamera("Câmera ligada");
       return true;
     } catch (erro) {
-      pararCamera(null, false);
+      pararCamera(null, false, true);
+      cameraUsos.delete(uso);
       const negada = ["NotAllowedError", "PermissionDeniedError", "SecurityError"].includes(erro?.name);
       const usoVigia = uso === "vigia";
       estadoDaCamera(
@@ -346,6 +541,47 @@ async function ligarCamera(uso = "manual") {
   })();
   atualizarBotoesVoz();
   return cameraPendente;
+}
+
+async function restaurarUsosCamera(tentarAposPendente = true) {
+  if (document.visibilityState !== "visible") return false;
+  if (fluxoCamera) return true;
+  if (cameraPendente) {
+    try { await cameraPendente; } catch { /* a tentativa é tratada por quem a iniciou */ }
+    if (fluxoCamera) return true;
+    if (document.visibilityState !== "visible" || !tentarAposPendente) return false;
+    return restaurarUsosCamera(false);
+  }
+  const usos = [...cameraUsos];
+  if (!usos.length) return false;
+  usos.sort((a, b) => Number(b === "vigia") - Number(a === "vigia"));
+  await Promise.all(usos.map((uso) => ligarCamera(uso)));
+  return Boolean(fluxoCamera);
+}
+
+async function recuperarCameraVigia() {
+  if (!vigiaLigado || vigiaOculto || document.visibilityState !== "visible" || vigiaRecuperandoCamera) return;
+  if (vigiaRecuperouCamera) {
+    desligarVigiaComMotivo("camera_parou");
+    return;
+  }
+  vigiaRecuperouCamera = true;
+  vigiaRecuperandoCamera = true;
+  definirEstadoVigia("Câmera parou. Tentando religar...");
+  try {
+    cameraUsos.add("vigia");
+    if (!await restaurarUsosCamera()) {
+      desligarVigiaComMotivo("camera_parou");
+      return;
+    }
+    vigiaRecuperouCamera = false;
+    vigiaTick = Date.now();
+    definirEstadoVigia("Vigia ligado");
+  } catch {
+    desligarVigiaComMotivo("camera_parou");
+  } finally {
+    vigiaRecuperandoCamera = false;
+  }
 }
 
 function esperarVideoPronto(limiteMs = 6000) {
@@ -409,6 +645,8 @@ async function falarAlertaVigia(alerta) {
   atualizarBotoesVoz();
   try {
     await pausarFalarRetomar(alerta.mensagem, true, true, geracaoFala);
+  } catch {
+    definirEstadoVoz("Não consegui falar o alerta do Vigia.", true);
   } finally {
     if (geracaoFala === vigiaSpeechGeneration) {
       vigiaAlertaFalando = false;
@@ -440,6 +678,7 @@ function anunciarAlertaVigia(alerta) {
   const anterior = vigiaAlertasRecentes.get(alerta.mensagem);
   if (alerta.urgencia !== "alta" && anterior && agora - anterior < VIGIA_REPETICAO_MS) return;
   vigiaAlertasRecentes.set(alerta.mensagem, agora);
+  adicionarMensagem("alert", alerta.mensagem);
   if (alerta.urgencia === "alta") {
     invalidarAlertaVigiaPendente();
     window.speechSynthesis?.cancel();
@@ -450,23 +689,64 @@ function anunciarAlertaVigia(alerta) {
   drenarAlertaVigia();
 }
 
-function encerrarVigiaPorFalha() {
-  if (!vigiaLigado) return;
-  desligarVigia(false);
-  definirEstadoVigia("Vigia indisponível", true);
-  void pausarFalarRetomar("Vigia indisponível", false, true);
+const MENSAGENS_FIM_VIGIA = Object.freeze({
+  cota: "Cota do Gemini esgotada",
+  erro: "Sem resposta do servidor",
+  token: "Token inválido",
+  invalido: "Resposta inválida do Vigia",
+  rede: "Falha de rede",
+  timeout: "Tempo de resposta esgotado",
+  camera_parou: "Câmera parou",
+  tela_oculta: "Tela oculta",
+  inesperado: "Erro inesperado",
+  usuario: "Vigia desligado",
+});
+
+function desligarVigiaComMotivo(motivo, anunciar = true) {
+  if (!vigiaLigado && !vigiaStarting) return;
+  vigiaLigado = false;
+  vigiaStarting = false;
+  vigiaOculto = false;
+  vigiaGeracao++;
+  if (vigiaTimer) window.clearInterval(vigiaTimer);
+  vigiaTimer = null;
+  invalidarAlertaVigiaPendente();
+  vigiaAlertasRecentes.clear();
+  if (vigiaAlertaFalando) window.speechSynthesis?.cancel();
+  vigiaSpeechGeneration++;
+  vigiaAlertaFalando = false;
+  pararCamera("vigia");
+  liberarWakeLock();
+  const codigo = Object.hasOwn(MENSAGENS_FIM_VIGIA, motivo) ? motivo : "inesperado";
+  const mensagem = MENSAGENS_FIM_VIGIA[codigo];
+  definirEstadoVigia(codigo === "usuario" ? mensagem : `Vigia desligado: ${mensagem}`, codigo !== "usuario");
+  atualizarBotoesVoz();
+  console.info(codigo);
+  if (anunciar) void pausarFalarRetomar(mensagem, false, true).catch(() => {});
 }
 
-function registrarFalhaVigia() {
+function registrarFalhaVigia(motivo = "erro") {
   if (!vigiaLigado) return;
   vigiaFailures++;
-  if (vigiaFailures >= 3) encerrarVigiaPorFalha();
+  const codigo = Object.hasOwn(MENSAGENS_FIM_VIGIA, motivo) ? motivo : "erro";
+  if (!vigiaFalhasAvisadas) {
+    vigiaFalhasAvisadas = true;
+    definirEstadoVigia("Vigia com falhas. Tentando novamente.", true);
+    void pausarFalarRetomar("Vigia com falhas", false, true).catch(() => {});
+  }
+  if (vigiaFailures > 3) {
+    desligarVigiaComMotivo(codigo);
+    return;
+  }
+  const espera = [4, 8, 16][vigiaFailures - 1];
+  vigiaRetryAt = Date.now() + espera * 1000;
 }
 
 async function analisarQuadroVigia() {
   if (!vigiaLigado || vigiaInFlight || ocupado || voiceRequestInFlight || document.visibilityState !== "visible") return;
+  if (vigiaOculto) return;
   if (!fluxoCamera) {
-    registrarFalhaVigia();
+    void recuperarCameraVigia();
     return;
   }
   vigiaInFlight = true;
@@ -475,14 +755,16 @@ async function analisarQuadroVigia() {
   let quadro = null;
   try {
     quadro = await capturarQuadro(640);
-    if (!vigiaLigado || geracao !== vigiaGeracao || versaoVoz !== vozRequestVersion || voiceRequestInFlight) return;
+    if (!vigiaLigado || vigiaOculto || document.visibilityState !== "visible" || geracao !== vigiaGeracao || versaoVoz !== vozRequestVersion || voiceRequestInFlight) return;
     const formulario = new FormData();
     formulario.append("foto", quadro, "vigia.jpg");
     const resposta = await requisitar("vigia", formulario, () => {}, VIGIA_TIMEOUT_MS);
-    if (!vigiaLigado || geracao !== vigiaGeracao || versaoVoz !== vozRequestVersion || voiceRequestInFlight) return;
+    if (!vigiaLigado || vigiaOculto || document.visibilityState !== "visible" || geracao !== vigiaGeracao || versaoVoz !== vozRequestVersion || voiceRequestInFlight) return;
     if (resposta.ocupado === true) return;
     if (resposta.indisponivel === true) {
-      encerrarVigiaPorFalha();
+      const motivo = ["cota", "erro", "invalido"].includes(resposta.motivo) ? resposta.motivo : "erro";
+      if (motivo === "cota") desligarVigiaComMotivo(motivo);
+      else registrarFalhaVigia(motivo);
       return;
     }
     if (
@@ -490,17 +772,31 @@ async function analisarQuadroVigia() {
       || typeof resposta.mensagem !== "string"
       || !["alta", "media"].includes(resposta.urgencia)
     ) {
-      registrarFalhaVigia();
+      registrarFalhaVigia("invalido");
       return;
     }
     vigiaFailures = 0;
+    vigiaRetryAt = 0;
+    vigiaFalhasAvisadas = false;
     vigiaLastSuccess = Date.now();
     vigiaSemRespostaAvisada = false;
     definirEstadoVigia("Vigia ligado");
     if (resposta.alerta) anunciarAlertaVigia(resposta);
-  } catch {
-    if (vigiaLigado && geracao === vigiaGeracao && versaoVoz === vozRequestVersion && !voiceRequestInFlight) {
-      registrarFalhaVigia();
+  } catch (erro) {
+    if (erro?.status === 401 && vigiaLigado && geracao === vigiaGeracao) {
+      desligarVigiaComMotivo("token");
+      token = "";
+      try { window.localStorage.removeItem(TOKEN_STORAGE_KEY); } catch { /* storage indisponível */ }
+      pedirToken("Token inválido ou expirado. Cole um token válido para continuar.");
+      return;
+    }
+    if (vigiaLigado && !vigiaOculto && document.visibilityState === "visible" && geracao === vigiaGeracao && versaoVoz === vozRequestVersion && !voiceRequestInFlight) {
+      if (!fluxoCamera || videoCamera.videoWidth <= 0 || videoCamera.videoHeight <= 0) {
+        void recuperarCameraVigia();
+      } else {
+        const motivo = ["rede", "timeout", "invalido", "erro"].includes(erro?.motivo) ? erro.motivo : "inesperado";
+        registrarFalhaVigia(motivo);
+      }
     }
   } finally {
     quadro = null;
@@ -541,10 +837,10 @@ async function tocarTiqueDiscreto() {
 function pulsarVigia() {
   if (!vigiaLigado) return;
   const agora = Date.now();
-  if (agora - vigiaLastSuccess >= VIGIA_SINAL_VIDA_MS && !vigiaSemRespostaAvisada) {
+  if (document.visibilityState === "visible" && !vigiaOculto && vigiaFailures === 0 && agora - vigiaLastSuccess >= VIGIA_SINAL_VIDA_MS && !vigiaSemRespostaAvisada) {
     vigiaSemRespostaAvisada = true;
     definirEstadoVigia("Vigia sem resposta", true);
-    if (!voiceRequestInFlight && !ocupado) void pausarFalarRetomar("Vigia sem resposta", false, true);
+    if (!voiceRequestInFlight && !ocupado) void pausarFalarRetomar("Vigia sem resposta", false, true).catch(() => {});
   }
   if (
     agora - vigiaLastSuccess < VIGIA_SINAL_VIDA_MS
@@ -553,10 +849,13 @@ function pulsarVigia() {
     && !window.speechSynthesis?.speaking
   ) {
     vigiaLastTick = agora;
-    void tiqueVigia();
+    void tiqueVigia().catch(() => {});
   }
-  if (agora - vigiaTick >= VIGIA_INTERVAL_MS) {
+  const reintentarAgora = vigiaRetryAt > 0 && agora >= vigiaRetryAt;
+  const analiseRegular = agora - vigiaTick >= VIGIA_INTERVAL_MS;
+  if (reintentarAgora || (vigiaRetryAt === 0 && analiseRegular)) {
     vigiaTick = agora;
+    vigiaRetryAt = 0;
     void analisarQuadroVigia();
   }
 }
@@ -571,13 +870,16 @@ async function ligarVigia() {
     const cameraPronta = await ligarCamera("vigia");
     await aviso;
     if (!cameraPronta) {
-      definirEstadoVigia("Vigia desligado", true);
-      await pausarFalarRetomar("Não consegui ligar a câmera. Vigia desligado.", false, true);
+      desligarVigiaComMotivo("camera_parou");
       return;
     }
     vigiaLigado = true;
+    vigiaOculto = false;
     vigiaGeracao++;
     vigiaFailures = 0;
+    vigiaRetryAt = 0;
+    vigiaFalhasAvisadas = false;
+    vigiaRecuperouCamera = false;
     vigiaLastSuccess = Date.now();
     vigiaLastTick = Date.now();
     vigiaTick = Date.now();
@@ -586,8 +888,7 @@ async function ligarVigia() {
     void bloquearTela();
     definirEstadoVigia("Vigia ligado");
   } catch {
-    pararCamera("vigia");
-    definirEstadoVigia("Vigia desligado", true);
+    desligarVigiaComMotivo("inesperado");
   } finally {
     vigiaStarting = false;
     atualizarBotoesVoz();
@@ -595,22 +896,7 @@ async function ligarVigia() {
 }
 
 function desligarVigia(anunciar = true) {
-  if (!vigiaLigado && !vigiaStarting) return;
-  vigiaLigado = false;
-  vigiaStarting = false;
-  vigiaGeracao++;
-  if (vigiaTimer) window.clearInterval(vigiaTimer);
-  vigiaTimer = null;
-  invalidarAlertaVigiaPendente();
-  vigiaAlertasRecentes.clear();
-  if (vigiaAlertaFalando) window.speechSynthesis?.cancel();
-  vigiaSpeechGeneration++;
-  vigiaAlertaFalando = false;
-  pararCamera("vigia");
-  liberarWakeLock();
-  definirEstadoVigia("Vigia desligado");
-  atualizarBotoesVoz();
-  if (anunciar) void pausarFalarRetomar("Vigia desligado", false, true);
+  desligarVigiaComMotivo("usuario", anunciar);
 }
 
 function mensagemDePermissao(erro) {
@@ -630,62 +916,129 @@ function prepararContextoAudio() {
   const ConstrutorAudio = window.AudioContext || window.webkitAudioContext;
   if (!ConstrutorAudio) throw new Error("Este Safari não oferece captura de áudio.");
   if (!contextoAudio) contextoAudio = new ConstrutorAudio();
-  if (contextoAudio.state === "suspended") void contextoAudio.resume();
+  if (!audioContextListener) {
+    audioContextListener = () => {
+      console.info("escuta_audio_context", contextoAudio.state === "running" ? "running" : contextoAudio.state);
+      if (contextoAudio.state === "closed" && escutaLigada) void falhaTerminalMicrofone("contexto_fechado");
+      else if (contextoAudio.state === "suspended" && escutaLigada && document.visibilityState === "visible" && estadoEscuta !== "falando") void retomarContextoAudio("contexto_suspenso");
+    };
+    contextoAudio.addEventListener?.("statechange", audioContextListener);
+  }
   return contextoAudio;
 }
 
-async function iniciarCaptura(modo) {
+function definirGateMicrofone(aberto, motivo = "gate") {
+  if (!captura?.processador) return;
+  captura.gateAberto = aberto;
+  captura.processador.port.postMessage({ type: "gate", open: aberto });
+  console.info("escuta_gate", aberto ? "aberto" : "fechado", motivo);
+}
+
+async function iniciarCaptura(modo, gateInicial = true) {
   if (captura) {
-    modoCaptura = modo;
-    reiniciarDetector();
-    atualizarBotoesVoz();
-    return;
+    const faixaExistente = captura.fluxo.getAudioTracks()[0];
+    if (faixaExistente?.readyState === "live") {
+      modoCaptura = modo;
+      reiniciarDetector();
+      definirGateMicrofone(gateInicial, "captura_reutilizada");
+      atualizarBotoesVoz();
+      return;
+    }
+    await descartarGrafoCaptura(false);
   }
   if (!window.isSecureContext) throw new Error("O microfone precisa de uma página HTTPS no Safari.");
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("Este Safari não oferece acesso ao microfone.");
-
   const contexto = prepararContextoAudio();
   if (contexto.state === "suspended") await contexto.resume();
-  const fluxoPromise = navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: { ideal: 1 }, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    video: false,
+  const fluxo = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: { ideal: 1 }, echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false,
   });
-  const fluxo = await fluxoPromise;
   try {
-    if (!contexto.audioWorklet || typeof AudioWorkletNode === "undefined") {
-      throw new Error("Este Safari não oferece o processamento de áudio necessário.");
-    }
+    if (!contexto.audioWorklet || typeof AudioWorkletNode === "undefined") throw new Error("Este Safari não oferece o processamento de áudio necessário.");
     await contexto.audioWorklet.addModule(new URL("voice-worklet.js", document.baseURI).href);
     const fonte = contexto.createMediaStreamSource(fluxo);
-    const processador = new AudioWorkletNode(contexto, "iris-audio-capture", {
-      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
-    });
+    const processador = new AudioWorkletNode(contexto, "iris-audio-capture", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     const silencioso = contexto.createGain();
     silencioso.gain.value = 0;
     processador.port.onmessage = (evento) => tratarBlocoAudio(evento.data, contexto.sampleRate);
-    fonte.connect(processador);
-    processador.connect(silencioso);
-    silencioso.connect(contexto.destination);
-    captura = { fluxo, fonte, processador, silencioso };
+    fonte.connect(processador); processador.connect(silencioso); silencioso.connect(contexto.destination);
+    captura = { fluxo, fonte, processador, silencioso, gateAberto: false };
+    instalarEventosMicrofone(fluxo);
     modoCaptura = modo;
     reiniciarDetector();
+    definirGateMicrofone(gateInicial, "captura_iniciada");
     atualizarBotoesVoz();
   } catch (erro) {
-    for (const faixa of fluxo.getTracks()) faixa.stop();
+    for (const faixa of fluxo.getAudioTracks()) faixa.stop();
     throw erro;
   }
 }
 
-function pararCaptura() {
+function instalarEventosMicrofone(fluxo) {
+  for (const faixa of fluxo.getAudioTracks()) {
+    faixa.addEventListener("ended", () => { console.info("escuta_trilha", "ended"); if (escutaLigada) void recuperarMicrofone("trilha_encerrada"); });
+    faixa.addEventListener("mute", () => { console.info("escuta_trilha", "mute"); if (escutaLigada) void recuperarMicrofone("trilha_mutada"); });
+    faixa.addEventListener("unmute", () => console.info("escuta_trilha", "unmute"));
+  }
+}
+
+async function descartarGrafoCaptura(pararTrilhas = false) {
   const atual = captura;
-  captura = null;
-  modoCaptura = null;
+  captura = null; modoCaptura = null;
   if (!atual) return;
+  try { atual.processador.port.postMessage({ type: "gate", open: false }); } catch { /* worklet encerrado */ }
   atual.processador.port.onmessage = null;
   try { atual.fonte.disconnect(); } catch { /* já desconectado */ }
   try { atual.processador.disconnect(); } catch { /* já desconectado */ }
   try { atual.silencioso.disconnect(); } catch { /* já desconectado */ }
-  for (const faixa of atual.fluxo.getTracks()) faixa.stop();
+  if (pararTrilhas) for (const faixa of atual.fluxo.getAudioTracks()) faixa.stop();
+}
+
+function pararCaptura() {
+  definirGateMicrofone(false, "pausada");
+  modoCaptura = null;
+}
+
+async function retomarContextoAudio(motivo) {
+  try { if (contextoAudio?.state === "suspended") await contextoAudio.resume(); console.info("escuta_audio_context", contextoAudio?.state || "indisponivel", motivo); }
+  catch { console.info("escuta_audio_context", "resume_falhou", motivo); }
+}
+
+async function recuperarMicrofone(motivo) {
+  const sessao = geracaoEscuta;
+  if (!escutaLigada || document.visibilityState !== "visible" || recuperacaoMicrofonePendente || estadoEscuta === "desligada") return;
+  recuperacaoMicrofonePendente = true;
+  geracaoFalaIRIS++;
+  transicionarEscuta("preparando", motivo);
+  const espera = atrasoReaberturaMicrofone(Date.now(), ultimaReaberturaMicrofone);
+  window.setTimeout(async () => {
+    if (!escutaLigada || sessao !== geracaoEscuta) { recuperacaoMicrofonePendente = false; return; }
+    ultimaReaberturaMicrofone = Date.now();
+    try {
+      await descartarGrafoCaptura(false);
+      await iniciarCaptura("wake", false);
+      if (!escutaLigada || sessao !== geracaoEscuta) return;
+      definirGateMicrofone(false, "anuncio_reinicio");
+      transicionarEscuta("falando", motivo);
+      await falar("Microfone reiniciado", true);
+      if (escutaLigada && sessao === geracaoEscuta) {
+        await retomarContextoAudio("apos_reinicio"); modoCaptura = "wake";
+        if (document.visibilityState === "visible") definirGateMicrofone(true, "apos_reinicio");
+        if (!voiceRequestInFlight) transicionarEscuta(proximaAtivacao ? "ouvindo" : "janela_pedido", "microfone_recuperado");
+      }
+    } catch (erro) { await falhaTerminalMicrofone(erro?.name || "reabertura_falhou"); }
+    finally { recuperacaoMicrofonePendente = false; }
+  }, espera);
+}
+
+async function falhaTerminalMicrofone(motivo) {
+  if (!escutaLigada) return;
+  console.info("escuta_desligamento", motivo);
+  const mensagem = "Microfone desconectado. Escuta desligada.";
+  geracaoFalaIRIS++;
+  transicionarEscuta("desligada", motivo); encerrarJanelaComando(); liberarWakeLock();
+  await descartarGrafoCaptura(true); pararCamera("escuta");
+  definirEstadoVoz(mensagem, true); atualizarBotoesVoz(); await falar(mensagem, true);
 }
 
 function rms(bloco) {
@@ -730,12 +1083,14 @@ function encerrarJanelaComando() {
 function abrirJanelaComando() {
   encerrarJanelaComando();
   proximaAtivacao = false;
+  transicionarEscuta("janela_pedido", "janela_8s");
+  if (document.visibilityState === "visible") definirGateMicrofone(true, "janela_pedido");
   definirEstadoVoz("Diga seu pedido em até 8 segundos.");
   janelaComandoTimer = window.setTimeout(() => {
     janelaComandoTimer = null;
     proximaAtivacao = true;
     reiniciarDetector();
-    if (escutaLigada) definirEstadoVoz(estadoEscutaLigada(), avisoWakeLock);
+    if (escutaLigada) { transicionarEscuta("ouvindo", "janela_expirada"); if (document.visibilityState === "visible") definirGateMicrofone(true, "janela_expirada"); definirEstadoVoz(estadoEscutaLigada(), avisoWakeLock); }
   }, JANELA_COMANDO_MS);
 }
 
@@ -776,6 +1131,7 @@ function tratarBlocoAudio(blocoRecebido, taxa) {
   }
   speechBlocks++;
   if (speechBlocks >= 2) {
+    transicionarEscuta("gravando_trecho", "voz_detectada");
     activeSegment = preRoll.map((parte) => parte.slice());
     silenceSamples = 0;
     speechBlocks = 0;
@@ -841,13 +1197,15 @@ async function enviarSegmentoWake(taxa) {
   const ativacao = proximaAtivacao;
   proximaAtivacao = true;
   if (!ativacao) encerrarJanelaComando();
+  transicionarEscuta("processando", "trecho_enviado");
   const wav = criarWav(blocos, taxa);
   await enviarAudio(wav, ativacao);
 }
 
-async function processarPedidoVisual(pergunta) {
+async function processarPedidoVisual(pergunta, sessao = geracaoEscuta) {
   let quadro = null;
-  if (modoCaptura === "wake") pararCaptura();
+  if (modoCaptura === "wake") definirGateMicrofone(false, "pedido_visual");
+  transicionarEscuta("processando", "pedido_visual");
   definirEstadoVoz("Olhando...");
   try {
     if (!fluxoCamera) throw new Error("A câmera não está ligada.");
@@ -859,18 +1217,19 @@ async function processarPedidoVisual(pergunta) {
     formulario.append("foto", quadro, "foto.jpg");
     formulario.append("pergunta", pergunta);
     const resposta = await requisitar("ver", formulario, () => definirEstadoVoz("Olhando..."));
+    if (sessao !== geracaoEscuta) return true;
     if (typeof resposta.descricao !== "string" || !resposta.descricao.trim()) {
       throw new Error("Não consegui analisar a imagem. Tente novamente.");
     }
     adicionarMensagem("user", pergunta);
     adicionarMensagem("assistant", resposta.descricao.trim());
-    await falar(resposta.descricao.trim());
+    await pausarFalarRetomar(resposta.descricao.trim());
     return false;
   } catch (erro) {
     if (erro?.status === 401) throw erro;
     const mensagem = erro instanceof Error ? erro.message : "Não consegui analisar a imagem. Tente novamente.";
     definirEstadoVoz(mensagem, true);
-    await falar(mensagem);
+    await pausarFalarRetomar(mensagem, false, true);
     return true;
   } finally {
     quadro = null;
@@ -880,21 +1239,29 @@ async function processarPedidoVisual(pergunta) {
 async function enviarAudio(wav, ativacao) {
   let preservarEstadoVoz = false;
   voiceRequestInFlight = true;
+  if (escutaLigada) transicionarEscuta("processando", "requisicao_audio");
+  const sessao = geracaoEscuta;
   vozRequestVersion++;
   invalidarAlertaVigiaPendente();
   if (vigiaInFlight) {
-    await new Promise((resolver) => { vigiaIdleResolver = resolver; });
+    await aguardarAnaliseVigia();
+    if (sessao !== geracaoEscuta) {
+      voiceRequestInFlight = false;
+      atualizarBotoesVoz();
+      return;
+    }
   }
   atualizarBotoesVoz();
   definirEstadoVoz("Pensando...");
   try {
     const resposta = await requisitar("audio", formularioAudio(wav, ativacao), () => definirEstadoVoz("Pensando..."));
+    if (sessao !== geracaoEscuta) return;
     if (resposta.ocupado === true) return;
     if (resposta.precisa_imagem === true) {
       if (typeof resposta.pergunta !== "string" || !resposta.pergunta.trim()) {
         throw new Error("Não consegui entender o pedido da imagem.");
       }
-      preservarEstadoVoz = await processarPedidoVisual(resposta.pergunta.trim());
+      preservarEstadoVoz = await processarPedidoVisual(resposta.pergunta.trim(), sessao);
       return;
     }
     if (ativacao) {
@@ -928,11 +1295,11 @@ async function enviarAudio(wav, ativacao) {
       token = "";
       try { window.localStorage.removeItem(TOKEN_STORAGE_KEY); } catch { /* storage indisponível */ }
       pedirToken("Token inválido ou expirado. Cole um token válido para continuar.");
-      escutaLigada = false;
+      transicionarEscuta("desligada", "token_invalido");
       encerrarJanelaComando();
       liberarWakeLock();
-      pararCaptura();
-      if (vigiaLigado) desligarVigia(false);
+      await descartarGrafoCaptura(true);
+      if (vigiaLigado) desligarVigiaComMotivo("token");
       pararCamera();
       return;
     }
@@ -940,33 +1307,61 @@ async function enviarAudio(wav, ativacao) {
     preservarEstadoVoz = true;
   } finally {
     voiceRequestInFlight = false;
-    if (escutaLigada && modoCaptura === "wake" && captura) reiniciarDetector();
-    if (escutaLigada && !captura && modoCaptura !== "manual") {
-      try {
-        await iniciarCaptura("wake");
-        if (!preservarEstadoVoz) definirEstadoVoz(estadoEscutaLigada(), avisoWakeLock);
-      } catch (erro) {
-        escutaLigada = false;
-        liberarWakeLock();
-        definirEstadoVoz(mensagemDePermissao(erro), true);
-      }
-    } else if (escutaLigada) {
-      if (!preservarEstadoVoz) definirEstadoVoz(estadoEscutaLigada(), avisoWakeLock);
-    } else if (modoCaptura !== "manual") {
+    if (escutaLigada && sessao === geracaoEscuta && modoCaptura === "wake" && captura) reiniciarDetector();
+    if (escutaLigada && sessao === geracaoEscuta && !recuperacaoMicrofonePendente && modoCaptura !== "manual" && captura) {
+      await retomarContextoAudio("fim_requisicao");
+      modoCaptura = "wake";
+      if (document.visibilityState === "visible") definirGateMicrofone(true, "fim_requisicao");
+      const alvo = proximaAtivacao ? "ouvindo" : "janela_pedido";
+      transicionarEscuta(alvo, "fim_requisicao");
+      if (!preservarEstadoVoz) definirEstadoVoz(alvo === "janela_pedido" ? "Diga seu pedido em até 8 segundos." : estadoEscutaLigada(), avisoWakeLock);
+    } else if (!escutaLigada && modoCaptura !== "manual") {
       definirEstadoVoz("Escuta desligada");
     }
     atualizarBotoesVoz();
   }
 }
 
+function aguardarAnaliseVigia() {
+  return new Promise((resolver) => {
+    let finalizada = false;
+    const timer = window.setTimeout(() => {
+      if (!finalizada && vigiaInFlight) {
+        vigiaGeracao++;
+        vigiaInFlight = false;
+        vigiaIdleResolver = null;
+        registrarFalhaVigia("timeout");
+      }
+      finalizada = true;
+      resolver();
+    }, VIGIA_TIMEOUT_MS + 8000);
+    vigiaIdleResolver = () => {
+      if (finalizada) return;
+      finalizada = true;
+      window.clearTimeout(timer);
+      vigiaIdleResolver = null;
+      resolver();
+    };
+  });
+}
+
 async function pausarFalarRetomar(texto, comBipe = false, forcarSilencio = false, geracaoVigia = null) {
+  const sessao = geracaoEscuta;
+  const numeroFala = ++geracaoFalaIRIS;
   const retomar = escutaLigada && modoCaptura === "wake";
-  if (retomar) pararCaptura();
+  const estadoAnterior = estadoEscuta;
+  if (retomar) definirGateMicrofone(false, "fala");
+  if (escutaLigada) transicionarEscuta("falando", "sintese");
   if (comBipe && (!falaSilenciada || forcarSilencio)) await tocarBipe();
   await falar(texto, forcarSilencio);
+  if (numeroFala !== geracaoFalaIRIS || sessao !== geracaoEscuta) return;
   if (retomar && escutaLigada && !voiceRequestInFlight && (geracaoVigia === null || geracaoVigia === vigiaSpeechGeneration)) {
-    await iniciarCaptura("wake");
-    definirEstadoVoz(estadoEscutaLigada(), avisoWakeLock);
+    await retomarContextoAudio("apos_fala");
+    modoCaptura = "wake";
+    if (document.visibilityState === "visible") definirGateMicrofone(true, "apos_fala");
+    const alvo = estadoAnterior === "janela_pedido" || !proximaAtivacao ? "janela_pedido" : "ouvindo";
+    transicionarEscuta(alvo, "fala_concluida");
+    definirEstadoVoz(alvo === "janela_pedido" ? "Diga seu pedido em até 8 segundos." : estadoEscutaLigada(), avisoWakeLock);
   }
 }
 
@@ -996,8 +1391,8 @@ function vibrar() {
 
 function erroMicrofone(erro) {
   voiceStarting = false;
-  escutaLigada = false;
-  pararCaptura();
+  if (escutaLigada) transicionarEscuta("desligada", "falha_inicial");
+  void descartarGrafoCaptura(true);
   pararCamera("escuta");
   liberarWakeLock();
   botaoFalar.setAttribute("aria-pressed", "false");
@@ -1012,7 +1407,7 @@ async function bloquearTela() {
     avisoWakeLock = true;
     if (vigiaLigado) {
       definirEstadoVigia("Tela pode apagar, vigia limitado", true);
-      void falarPausandoEscuta("Tela pode apagar, vigia limitado");
+      void falarPausandoEscuta("Tela pode apagar, vigia limitado").catch(() => {});
     } else {
       definirEstadoVoz("Escuta ligada. Não há Wake Lock; mantenha o Safari aberto.", true);
     }
@@ -1038,7 +1433,7 @@ async function bloquearTela() {
         avisoWakeLock = true;
         if (vigiaLigado) {
           definirEstadoVigia("Tela pode apagar, vigia limitado", true);
-          void falarPausandoEscuta("Tela pode apagar, vigia limitado");
+          void falarPausandoEscuta("Tela pode apagar, vigia limitado").catch(() => {});
         } else {
           definirEstadoVoz("Escuta ligada. A proteção da tela foi perdida; tentando reativar.", true);
         }
@@ -1049,7 +1444,7 @@ async function bloquearTela() {
     avisoWakeLock = true;
     if (vigiaLigado) {
       definirEstadoVigia("Tela pode apagar, vigia limitado", true);
-      void falarPausandoEscuta("Tela pode apagar, vigia limitado");
+      void falarPausandoEscuta("Tela pode apagar, vigia limitado").catch(() => {});
     } else {
       definirEstadoVoz("Escuta ligada. Não consegui manter a tela ativa; mantenha o Safari aberto.", true);
     }
@@ -1079,43 +1474,31 @@ function liberarWakeLock() {
 async function ligarEscuta() {
   if (escutaLigada || voiceStarting || voiceRequestInFlight || ocupado) return;
   voiceStarting = true;
-  escutaLigada = true;
+  transicionarEscuta("preparando", "toque_usuario");
+  const sessao = geracaoEscuta;
   proximaAtivacao = true;
   encerrarJanelaComando();
   atualizarBotoesVoz();
   definirEstadoVoz("Preparando microfone...");
-  let falaDeDesbloqueio = Promise.resolve();
   try {
     prepararContextoAudio();
-    // Chamada de fala dentro do toque para liberar a síntese no Safari iOS.
-    falaDeDesbloqueio = falar("Escuta ligada.");
-    await ligarCamera("escuta");
-    if (!escutaLigada) return;
-    const permissao = navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: { ideal: 1 }, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      video: false,
-    });
+    const falaDeDesbloqueio = falar("Escuta ligada.");
     void bloquearTela();
-    const fluxoInicial = await permissao;
-    for (const faixa of fluxoInicial.getTracks()) faixa.stop();
-    let desbloqueioExpirou = false;
-    let temporizadorDesbloqueio;
-    await Promise.race([
-      falaDeDesbloqueio,
-      new Promise((resolver) => {
-        temporizadorDesbloqueio = window.setTimeout(() => {
-          desbloqueioExpirou = true;
-          resolver();
-        }, 8000);
-      }),
-    ]);
-    window.clearTimeout(temporizadorDesbloqueio);
-    if (desbloqueioExpirou) window.speechSynthesis?.cancel();
-    if (!escutaLigada) return;
-    await iniciarCaptura("wake");
+    await iniciarCaptura("wake", false);
+    if (!escutaLigada || sessao !== geracaoEscuta) return;
+    definirGateMicrofone(false, "fala_inicial");
+    transicionarEscuta("falando", "fala_inicial");
+    await falaDeDesbloqueio;
+    if (!escutaLigada || sessao !== geracaoEscuta) return;
+    await retomarContextoAudio("inicio_escuta");
+    modoCaptura = "wake";
+    if (document.visibilityState === "visible") definirGateMicrofone(true, "inicio_escuta");
+    transicionarEscuta("ouvindo", "inicio_concluido");
     definirEstadoVoz(estadoEscutaLigada(), avisoWakeLock);
+    void ligarCamera("escuta");
   } catch (erro) {
     erroMicrofone(erro);
+    await falar(mensagemDePermissao(erro), true);
   } finally {
     voiceStarting = false;
     atualizarBotoesVoz();
@@ -1123,11 +1506,11 @@ async function ligarEscuta() {
 }
 
 function desligarEscuta() {
-  escutaLigada = false;
+  transicionarEscuta("desligada", "toque_usuario");
   proximaAtivacao = true;
   encerrarJanelaComando();
   liberarWakeLock();
-  pararCaptura();
+  void descartarGrafoCaptura(true);
   pararCamera("escuta");
   reiniciarDetector();
   definirEstadoVoz("Escuta desligada");
@@ -1141,7 +1524,7 @@ async function iniciarFalar() {
     return;
   }
   if (escutaLigada && modoCaptura === "wake") {
-    escutaLigada = false;
+    transicionarEscuta("desligada", "falar_manual");
     proximaAtivacao = true;
     encerrarJanelaComando();
     liberarWakeLock();
@@ -1183,6 +1566,8 @@ async function encerrarFalar(automatico) {
   manualFrames = [];
   manualSamples = 0;
   pararCaptura();
+  if (!escutaLigada) await descartarGrafoCaptura(true);
+  else transicionarEscuta("ouvindo", "gravacao_manual_concluida");
   vibrar();
   if (!blocos.length) {
     definirEstadoVoz("Não captei áudio. Toque em Falar e tente novamente.", true);
@@ -1216,29 +1601,89 @@ botaoVigia.addEventListener("click", () => {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") {
     cameraUsos.delete("manual");
+    if (vigiaLigado) {
+      vigiaOculto = true;
+      definirEstadoVigia("Vigia pausado: tela oculta");
+    }
     pararCamera(null, true, true);
+    if (escutaLigada) { definirGateMicrofone(false, "pagina_oculta"); console.info("escuta_visibilidade", "oculta"); }
     return;
   }
-  if (cameraUsos.has("escuta") && !fluxoCamera) void ligarCamera("escuta");
-  else if (cameraUsos.has("vigia") && !fluxoCamera) void ligarCamera("vigia");
+  if (vigiaLigado && vigiaOculto) {
+    vigiaOculto = false;
+    definirEstadoVigia("Retomando Vigia...");
+    void restaurarUsosCamera().then((recuperada) => {
+      if (!vigiaLigado) return;
+      if (!recuperada) {
+        desligarVigiaComMotivo("camera_parou");
+        return;
+      }
+      vigiaRecuperouCamera = false;
+      vigiaTick = Date.now();
+      definirEstadoVigia("Vigia ligado");
+    }).catch(() => desligarVigiaComMotivo("camera_parou"));
+  } else if (!fluxoCamera && cameraUsos.size) {
+    void restaurarUsosCamera();
+  }
   if (!mantendoTelaAtiva()) return;
   if (!wakeLock) {
     avisoWakeLock = true;
     if (vigiaLigado) {
       definirEstadoVigia("Tela pode apagar, vigia limitado", true);
-      void falarPausandoEscuta("Tela pode apagar, vigia limitado");
+      void falarPausandoEscuta("Tela pode apagar, vigia limitado").catch(() => {});
     } else {
       definirEstadoVoz("Escuta ligada. Tentando reativar a proteção da tela.", true);
     }
     void bloquearTela();
   }
   if (!escutaLigada) return;
+  console.info("escuta_visibilidade", "visivel");
   const faixa = captura?.fluxo.getAudioTracks()[0];
-  if (modoCaptura === "wake" && (!faixa || faixa.readyState !== "live" || faixa.muted)) {
-    pararCaptura();
-    void iniciarCaptura("wake").then(() => definirEstadoVoz(estadoEscutaLigada(), avisoWakeLock)).catch(erroMicrofone);
+  if (!faixa || faixa.readyState !== "live" || faixa.muted) {
+    void recuperarMicrofone("retorno_pagina");
+    return;
+  }
+  void retomarContextoAudio("pagina_visivel").then(() => {
+    if (escutaLigada && !voiceRequestInFlight) {
+      if (estadoEscuta === "falando" && window.speechSynthesis?.speaking) return;
+      modoCaptura = "wake";
+      const alvo = proximaAtivacao ? "ouvindo" : "janela_pedido";
+      if (estadoEscuta === "falando") transicionarEscuta(alvo, "fala_terminou_oculta");
+      else if (estadoEscuta !== "janela_pedido") transicionarEscuta("ouvindo", "pagina_visivel");
+      definirGateMicrofone(true, "pagina_visivel");
+    }
+  });
+});
+
+botaoMais.addEventListener("click", alternarPainelMais);
+botaoFecharMais.addEventListener("click", () => fecharPainelMais());
+botaoDigitar.addEventListener("click", alternarDigitar);
+document.addEventListener("keydown", (evento) => {
+  if (evento.key !== "Escape") return;
+  if (!painelMais.hidden) {
+    evento.preventDefault();
+    fecharPainelMais();
+  } else if (!formMensagem.hidden) {
+    evento.preventDefault();
+    formMensagem.hidden = true;
+    botaoDigitar.setAttribute("aria-expanded", "false");
+    botaoDigitar.lastChild.textContent = "Digitar";
+    botaoDigitar.focus();
   }
 });
+areaHistorico.addEventListener("scroll", () => {
+  const noFim = areaHistorico.scrollHeight - areaHistorico.scrollTop - areaHistorico.clientHeight < 48;
+  botaoIrFim.hidden = noFim || listaMensagens.children.length === 0;
+});
+botaoIrFim.addEventListener("click", () => {
+  areaHistorico.focus();
+  areaHistorico.scrollTo({ top: areaHistorico.scrollHeight, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  botaoIrFim.hidden = true;
+});
+atualizarAlturaVisivel();
+window.addEventListener("resize", atualizarAlturaVisivel);
+window.visualViewport?.addEventListener("resize", atualizarAlturaVisivel);
+window.visualViewport?.addEventListener("scroll", atualizarAlturaVisivel);
 
 atualizarBotoesVoz();
 
@@ -1368,7 +1813,6 @@ formToken.addEventListener("submit", (evento) => {
   tokenInput.setAttribute("aria-invalid", "false");
   mostrarConversa();
   definirEstado("Conectada. Você pode enviar uma mensagem ou tirar uma foto.", "success");
-  campoMensagem.focus();
 });
 
 tokenInput.addEventListener("input", () => {
@@ -1383,6 +1827,7 @@ formMensagem.addEventListener("submit", (evento) => {
   const texto = campoMensagem.value.trim();
   if (!texto || ocupado) return;
   campoMensagem.value = "";
+  campoMensagem.blur();
   postarMensagem(texto);
 });
 

@@ -19,7 +19,7 @@ class VigiaGemini(Vigia):
             raise ValueError("GEMINI_API_KEY não encontrada. Verifique a configuração da API.")
         if not modelos:
             raise ValueError("Nenhum modelo Gemini está configurado para o Vigia.")
-        self._client = criar_cliente(api_key, min(timeout_segundos, 7.0))
+        self._client = criar_cliente(api_key, min(timeout_segundos, 11.0))
         self._modelo = modelos[0]
         self._config = types.GenerateContentConfig(
             system_instruction=INSTRUCAO_VIGIA,

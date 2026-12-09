@@ -48,6 +48,13 @@ PALAVRAS_ATIVACAO = {
     "yris", "yres", "eiris", "irisse",
 }
 logger = logging.getLogger(__name__)
+ETAPAS_LATENCIA = ("upload", "decode", "whisper", "gemini")
+
+
+def _marcar_tempo(request: Request, etapa: str, inicio: float) -> None:
+    tempos = getattr(request.state, "tempos_servidor", None)
+    if tempos is not None:
+        tempos[etapa] += (time.perf_counter() - inicio) * 1000
 
 
 @dataclass
@@ -368,6 +375,15 @@ def _validar_resultado_vigia(resultado: Any) -> dict[str, Any]:
     return {"alerta": True, "mensagem": mensagem, "urgencia": urgencia}
 
 
+def _motivo_erro_vigia(erro: Exception) -> str:
+    codigo = getattr(erro, "code", None) or getattr(erro, "status_code", None)
+    resposta = getattr(erro, "response", None)
+    codigo = codigo or getattr(resposta, "status_code", None)
+    if codigo == 429 or str(codigo).upper() in {"429", "RESOURCE_EXHAUSTED"}:
+        return "cota"
+    return "erro"
+
+
 def _validar_foto(conteudo: bytes) -> _Foto:
     try:
         with Image.open(BytesIO(conteudo)) as imagem:
@@ -430,7 +446,23 @@ def criar_app(
 
     @app.middleware("http")
     async def evitar_cache_web(request: Request, call_next):
+        medir = request.url.path in {"/audio", "/ver", "/vigia"}
+        inicio_total = time.perf_counter()
+        if medir:
+            request.state.tempos_servidor = {etapa: 0.0 for etapa in ETAPAS_LATENCIA}
         resposta = await call_next(request)
+        if medir:
+            tempos = request.state.tempos_servidor
+            tempos["total"] = (time.perf_counter() - inicio_total) * 1000
+            resposta.headers["Server-Timing"] = ", ".join(
+                f"{etapa};dur={tempos[etapa]:.2f}" for etapa in (*ETAPAS_LATENCIA, "total")
+            )
+            if cfg.modo_debug:
+                logger.debug(
+                    "Latência %s: upload=%.2fms decode=%.2fms whisper=%.2fms gemini=%.2fms total=%.2fms",
+                    request.url.path,
+                    *(tempos[etapa] for etapa in (*ETAPAS_LATENCIA, "total")),
+                )
         if request.url.path not in {"/saude", "/mensagem", "/ver", "/objetos", "/audio", "/novo"}:
             resposta.headers["Cache-Control"] = "no-cache"
         return resposta
@@ -469,11 +501,23 @@ def criar_app(
 
     @app.post("/ver", dependencies=[Depends(autenticar)])
     async def ver(request: Request) -> dict[str, str]:
-        conteudo, pergunta = await _ler_formulario(request)
-        foto = _validar_foto(conteudo)
+        inicio = time.perf_counter()
+        try:
+            conteudo, pergunta = await _ler_formulario(request)
+        finally:
+            _marcar_tempo(request, "upload", inicio)
+        inicio = time.perf_counter()
+        try:
+            foto = _validar_foto(conteudo)
+        finally:
+            _marcar_tempo(request, "decode", inicio)
         async with app.state.lock:
             try:
-                descricao = await asyncio.to_thread(app.state.descritor.descrever, foto.jpg, pergunta)
+                inicio = time.perf_counter()
+                try:
+                    descricao = await asyncio.to_thread(app.state.descritor.descrever, foto.jpg, pergunta)
+                finally:
+                    _marcar_tempo(request, "gemini", inicio)
             except Exception as erro:
                 raise _erro(502, "Não consegui analisar esta imagem agora. Tente novamente.") from erro
             if descricao.strip():
@@ -508,8 +552,16 @@ def criar_app(
     async def vigia_rota(request: Request) -> dict[str, Any]:
         if app.state.lock.locked():
             return {"ocupado": True}
-        conteudo, _pergunta = await _ler_formulario(request)
-        foto = _validar_foto(conteudo)
+        inicio = time.perf_counter()
+        try:
+            conteudo, _pergunta = await _ler_formulario(request)
+        finally:
+            _marcar_tempo(request, "upload", inicio)
+        inicio = time.perf_counter()
+        try:
+            foto = _validar_foto(conteudo)
+        finally:
+            _marcar_tempo(request, "decode", inicio)
         if app.state.lock.locked():
             return {"ocupado": True}
         await app.state.lock.acquire()
@@ -528,19 +580,36 @@ def criar_app(
                 return app.state.vigia.analisar(foto.jpg)
 
             try:
-                resultado = await asyncio.to_thread(analisar)
+                inicio = time.perf_counter()
+                try:
+                    resultado = await asyncio.to_thread(analisar)
+                finally:
+                    _marcar_tempo(request, "gemini", inicio)
+            except Exception as erro:
+                return {"indisponivel": True, "motivo": _motivo_erro_vigia(erro)}
+            try:
                 return _validar_resultado_vigia(resultado)
+            except (TypeError, ValueError):
+                return {"indisponivel": True, "motivo": "invalido"}
             except Exception:
-                return {"indisponivel": True}
+                return {"indisponivel": True, "motivo": "erro"}
         finally:
             app.state.lock.release()
 
     @app.post("/audio", dependencies=[Depends(autenticar)])
     async def audio(request: Request) -> dict[str, Any]:
-        conteudo, ativacao = await _ler_formulario_audio(request)
+        inicio = time.perf_counter()
+        try:
+            conteudo, ativacao = await _ler_formulario_audio(request)
+        finally:
+            _marcar_tempo(request, "upload", inicio)
         if ativacao and app.state.lock.locked():
             return {"ocupado": True}
-        amostras, duracao = _ler_wav_pcm(conteudo)
+        inicio = time.perf_counter()
+        try:
+            amostras, duracao = _ler_wav_pcm(conteudo)
+        finally:
+            _marcar_tempo(request, "decode", inicio)
         if duracao < DURACAO_CLIPE_CURTO:
             amostras = np.pad(amostras, (0, round(TAXA_AUDIO * SILENCIO_FINAL_AUDIO)))
 
@@ -553,16 +622,16 @@ def criar_app(
                 return app.state.transcritor.transcrever(amostras, 16000).strip()
 
             try:
-                texto = await asyncio.to_thread(transcrever)
+                inicio = time.perf_counter()
+                try:
+                    texto = await asyncio.to_thread(transcrever)
+                finally:
+                    _marcar_tempo(request, "whisper", inicio)
             except Exception as erro:
                 raise _erro(502, "Não consegui transcrever o áudio. Tente novamente.") from erro
             comando = _extrair_comando(texto) if ativacao and texto else None
             if cfg.modo_debug:
-                logger.debug(
-                    "Duração do áudio: %.2f s; ativação detectada: %s",
-                    duracao,
-                    "sim" if comando is not None else "não",
-                )
+                logger.debug("Duração do áudio: %.2f s", duracao)
             if not texto:
                 raise _erro(422, "Não consegui reconhecer fala no áudio.")
 
@@ -580,13 +649,21 @@ def criar_app(
 
             if ativacao:
                 try:
-                    resposta = await asyncio.to_thread(app.state.modelo.responder, pedido)
+                    inicio = time.perf_counter()
+                    try:
+                        resposta = await asyncio.to_thread(app.state.modelo.responder, pedido)
+                    finally:
+                        _marcar_tempo(request, "gemini", inicio)
                 except Exception as erro:
                     raise _erro(502, "Não consegui responder agora. Tente novamente.") from erro
                 return {"ativada": True, "transcricao": pedido, "resposta": resposta}
 
             try:
-                resposta = await asyncio.to_thread(app.state.modelo.responder, texto)
+                inicio = time.perf_counter()
+                try:
+                    resposta = await asyncio.to_thread(app.state.modelo.responder, texto)
+                finally:
+                    _marcar_tempo(request, "gemini", inicio)
             except Exception as erro:
                 raise _erro(502, "Não consegui responder agora. Tente novamente.") from erro
             return {"transcricao": texto, "resposta": resposta}

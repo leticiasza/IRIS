@@ -4,11 +4,17 @@ class IrisAudioCapture extends AudioWorkletProcessor {
     this.tamanhoBloco = Math.max(128, Math.round(sampleRate * 0.02));
     this.bloco = new Float32Array(this.tamanhoBloco);
     this.preenchido = 0;
+    this.gateAberto = false;
+    this.port.onmessage = (evento) => {
+      if (evento.data?.type !== "gate") return;
+      this.gateAberto = evento.data.open === true;
+      this.preenchido = 0;
+    };
   }
 
   process(entradas, saidas) {
     const canal = entradas[0] && entradas[0][0];
-    if (canal) {
+    if (canal && this.gateAberto) {
       let origem = 0;
       while (origem < canal.length) {
         const copiar = Math.min(this.tamanhoBloco - this.preenchido, canal.length - origem);
@@ -22,6 +28,8 @@ class IrisAudioCapture extends AudioWorkletProcessor {
           this.preenchido = 0;
         }
       }
+    } else {
+      this.preenchido = 0;
     }
 
     for (const saida of saidas) {

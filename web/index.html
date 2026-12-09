@@ -19,7 +19,15 @@
           <img src="/marca/logo-original.png" alt="IRIS" width="52" height="52">
           <span class="brand-copy"><strong>IRIS</strong><span>Percepção com autonomia</span></span>
         </a>
-        <button class="button button-tertiary token-change" id="trocar-token" type="button">Trocar token</button>
+        <div class="header-status" aria-label="Estado da IRIS">
+          <p class="voice-status" id="estado-voz" role="status" aria-live="polite" aria-atomic="true">Escuta desligada</p>
+          <p class="vigia-status" id="estado-vigia" role="status" aria-live="polite" aria-atomic="true">Vigia desligado</p>
+          <p class="camera-status" id="estado-camera" role="status" aria-live="polite" aria-atomic="true">Câmera desligada</p>
+          <p class="request-status" id="estado-requisicao" role="status" aria-live="polite" hidden></p>
+        </div>
+        <button class="button button-tertiary button-small stop-speech" id="parar-fala" type="button" aria-label="Parar fala da IRIS">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="1"></rect></svg>Parar fala
+        </button>
       </header>
 
       <main id="conteudo-principal">
@@ -38,13 +46,15 @@
         </section>
 
         <section class="conversation" id="conversa" aria-labelledby="titulo-conversa" hidden>
-          <div class="welcome" id="estado-vazio">
-            <p class="eyebrow">Tecnologia que amplia a percepção</p>
-            <h1 id="titulo-conversa">Como posso ajudar?</h1>
-            <p>Envie uma mensagem ou tire uma foto para receber uma descrição.</p>
+          <div class="history-scroller" id="area-historico" tabindex="0" aria-label="Conversa. Role para ler mensagens anteriores.">
+            <div class="welcome" id="estado-vazio">
+              <p class="eyebrow">Tecnologia que amplia a percepção</p>
+              <h1 id="titulo-conversa">Como posso ajudar?</h1>
+              <p>Envie uma mensagem ou tire uma foto para receber uma descrição.</p>
+            </div>
+            <ol class="message-list" id="historico" aria-label="Histórico da conversa" aria-live="off" aria-relevant="additions text"></ol>
           </div>
-          <ol class="message-list" id="historico" aria-label="Histórico da conversa" aria-live="polite" aria-relevant="additions text"></ol>
-          <p class="request-status" id="estado-requisicao" role="status" aria-live="polite" hidden></p>
+          <button class="button button-secondary go-to-end" id="ir-para-fim" type="button" hidden>Ir para o fim</button>
           <div class="error-box" id="erro-requisicao" role="alert" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"></circle><path d="M12 8v4m0 4h.01"></path></svg>
             <p id="texto-erro"></p>
@@ -54,69 +64,39 @@
       </main>
 
       <section class="speech-tools" id="controles-fala" aria-label="Controles de voz" hidden>
-        <div class="voice-actions">
-          <button class="button button-primary voice-button" id="falar" type="button" aria-pressed="false" aria-describedby="ajuda-falar">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="2" width="6" height="12" rx="3"></rect><path d="M5 10a7 7 0 0 0 14 0m-7 7v5m-4 0h8"></path></svg>
-            Falar
-          </button>
-          <button class="button button-secondary voice-button" id="escuta" type="button" aria-pressed="false">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a6 6 0 0 0-6 6v3a6 6 0 0 0 12 0V9a6 6 0 0 0-6-6Z"></path><path d="M3 11v2m18-2v2m-9 8v-4m-4 4h8"></path></svg>
-            Escuta: ligar
-          </button>
+        <div class="voice-actions" aria-label="Ações principais">
+          <button class="button button-secondary voice-button" id="escuta" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a6 6 0 0 0-6 6v3a6 6 0 0 0 12 0V9a6 6 0 0 0-6-6Z"></path><path d="M3 11v2m18-2v2m-9 8v-4m-4 4h8"></path></svg>Escuta: desligada</button>
+          <button class="button button-primary voice-button vigia-toggle" id="vigia-toggle" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>Vigia: desligado</button>
+          <button class="button button-primary voice-button" id="falar" type="button" aria-pressed="false" aria-describedby="ajuda-falar"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="2" width="6" height="12" rx="3"></rect><path d="M5 10a7 7 0 0 0 14 0m-7 7v5m-4 0h8"></path></svg>Falar</button>
         </div>
-        <div class="camera-actions">
-          <button class="button button-secondary camera-toggle" id="camera-toggle" type="button" aria-pressed="false">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 5h-4L8 8H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-3z"></path><circle cx="12" cy="14" r="3"></circle></svg>
-            Câmera: ligar
-          </button>
+        <p class="voice-hint visually-hidden" id="ajuda-falar">Toque para gravar; toque novamente para enviar. Limite de 20 segundos.</p>
+        <div class="footer-actions">
+          <button class="button button-tertiary" id="mais-toggle" type="button" aria-expanded="false" aria-controls="painel-mais">Mais</button>
+          <button class="button button-tertiary" id="digitar-toggle" type="button" aria-expanded="false" aria-controls="form-mensagem">Digitar</button>
         </div>
-        <p class="camera-status" id="estado-camera" role="status" aria-live="polite" aria-atomic="true">Câmera desligada</p>
-        <div class="vigia-actions">
-          <button class="button button-primary vigia-toggle" id="vigia-toggle" type="button" aria-pressed="false">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-            Vigia: ligar
-          </button>
+        <div class="more-panel" id="painel-mais" hidden>
+          <div class="more-panel-actions">
+            <label class="visually-hidden" for="pergunta-foto">Pergunta opcional sobre a foto</label>
+            <input class="photo-question" id="pergunta-foto" type="text" maxlength="500" placeholder="Pergunta opcional sobre a foto" autocomplete="off">
+            <input class="visually-hidden file-input" id="foto" type="file" accept="image/jpeg,image/png,image/webp" capture="environment">
+            <label class="button button-secondary camera-button" for="foto" aria-label="Tirar foto"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 5h-4L8 8H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-3z"></path><circle cx="12" cy="14" r="3"></circle></svg>Tirar foto</label>
+            <button class="button button-tertiary objects-button" id="listar-objetos" type="button" disabled aria-label="Listar objetos da última foto"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect></svg>Listar objetos</button>
+            <button class="button button-secondary camera-toggle" id="camera-toggle" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 5h-4L8 8H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-3z"></path><circle cx="12" cy="14" r="3"></circle></svg>Câmera: ligar</button>
+            <button class="button button-tertiary button-small" id="silenciar" type="button" aria-pressed="false" aria-label="Silenciar a voz da IRIS"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12"></path></svg>Silenciar</button>
+            <button class="button button-tertiary" id="nova-conversa" type="button">Nova conversa</button>
+            <button class="button button-tertiary token-change" id="trocar-token" type="button">Trocar token</button>
+            <button class="button button-tertiary" id="fechar-mais" type="button">Fechar painel Mais</button>
+          </div>
+          <p class="audio-privacy">O áudio vai ao PC para transcrição local. O quadro só é enviado quando você faz um pedido visual.</p>
         </div>
-        <p class="vigia-status" id="estado-vigia" role="status" aria-live="polite" aria-atomic="true">Vigia desligado</p>
-        <p class="voice-hint" id="ajuda-falar">Toque para gravar; toque novamente para enviar. Limite de 20 segundos.</p>
-        <p class="voice-status" id="estado-voz" role="status" aria-live="polite" aria-atomic="true">Escuta desligada</p>
-        <p class="audio-privacy">O áudio vai ao PC para transcrição local. O quadro só é enviado quando você faz um pedido visual.</p>
-        <div class="speech-utilities" aria-label="Leitura das respostas">
-          <button class="button button-tertiary button-small" id="parar-fala" type="button">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="1"></rect></svg>
-            Parar fala
-          </button>
-          <button class="button button-tertiary button-small" id="silenciar" type="button" aria-pressed="false">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12"></path></svg>
-            Silenciar
-          </button>
-        </div>
+        <form class="composer" id="form-mensagem" hidden>
+          <label class="visually-hidden" for="texto-mensagem">Mensagem</label>
+          <div class="composer-row text-row">
+            <textarea id="texto-mensagem" rows="1" maxlength="4000" placeholder="Escreva ou dite uma mensagem" enterkeyhint="send"></textarea>
+            <button class="button button-primary send-button" id="enviar" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13"></path></svg>Enviar</button>
+          </div>
+        </form>
       </section>
-
-      <form class="composer" id="form-mensagem" hidden>
-        <label class="visually-hidden" for="pergunta-foto">Pergunta opcional sobre a foto</label>
-        <input class="photo-question" id="pergunta-foto" type="text" maxlength="500" placeholder="Pergunta opcional sobre a foto" autocomplete="off">
-        <div class="composer-row">
-          <input class="visually-hidden file-input" id="foto" type="file" accept="image/jpeg,image/png,image/webp" capture="environment">
-          <label class="button button-secondary camera-button" for="foto" aria-label="Tirar foto">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 5h-4L8 8H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-3z"></path><circle cx="12" cy="14" r="3"></circle></svg>
-            Tirar foto
-          </label>
-          <button class="button button-tertiary objects-button" id="listar-objetos" type="button" disabled aria-label="Listar objetos da última foto">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect></svg>
-            Listar objetos
-          </button>
-        </div>
-        <label class="visually-hidden" for="texto-mensagem">Mensagem</label>
-        <div class="composer-row text-row">
-          <textarea id="texto-mensagem" rows="1" maxlength="4000" placeholder="Escreva ou dite uma mensagem" enterkeyhint="send"></textarea>
-          <button class="button button-primary send-button" id="enviar" type="submit">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13"></path></svg>
-            Enviar
-          </button>
-        </div>
-        <button class="button button-tertiary new-chat" id="nova-conversa" type="button">Nova conversa</button>
-      </form>
       <video id="video-camera" class="camera-preview" autoplay playsinline muted aria-hidden="true"></video>
     </div>
   </body>

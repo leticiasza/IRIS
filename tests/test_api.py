@@ -92,6 +92,12 @@ class VigiaFalso:
         return self.resultado
 
 
+class ErroGeminiFalso(Exception):
+    def __init__(self, codigo):
+        super().__init__("erro simulado")
+        self.code = codigo
+
+
 def _cliente(tmp_path, transcritor=None, debug=False, vigia=None):
     modelo = ModeloFalso()
     descritor = DescritorFalso()
@@ -490,12 +496,22 @@ def test_vigia_com_lock_ocupado_retorna_imediatamente(tmp_path):
 )
 def test_vigia_resposta_invalida_falha_fechado(tmp_path, resultado):
     cliente, *_ = _cliente(tmp_path, vigia=VigiaFalso(resultado))
-    assert _enviar_vigia(cliente).json() == {"indisponivel": True}
+    assert _enviar_vigia(cliente).json() == {"indisponivel": True, "motivo": "invalido"}
 
 
 def test_vigia_erro_do_gemini_falha_fechado(tmp_path):
     cliente, *_ = _cliente(tmp_path, vigia=VigiaFalso(RuntimeError("quota")))
-    assert _enviar_vigia(cliente).json() == {"indisponivel": True}
+    assert _enviar_vigia(cliente).json() == {"indisponivel": True, "motivo": "erro"}
+
+
+def test_vigia_distingue_cota_429(tmp_path):
+    cliente, *_ = _cliente(tmp_path, vigia=VigiaFalso(ErroGeminiFalso(429)))
+    assert _enviar_vigia(cliente).json() == {"indisponivel": True, "motivo": "cota"}
+
+
+def test_vigia_timeout_do_modelo_e_erro_transitorio(tmp_path):
+    cliente, *_ = _cliente(tmp_path, vigia=VigiaFalso(TimeoutError("timeout")))
+    assert _enviar_vigia(cliente).json() == {"indisponivel": True, "motivo": "erro"}
 
 
 def test_vigia_saneia_mensagem_limita_oito_palavras_e_preenche_alerta_vazio(tmp_path):
@@ -568,7 +584,7 @@ def test_audio_em_debug_registra_apenas_duracao(tmp_path, caplog):
         resposta = _enviar_audio(cliente, _wav(), True)
     assert resposta.json() == {"ativada": False}
     assert "Duração do áudio: 0.20 s" in caplog.text
-    assert "ativação detectada: não" in caplog.text
+    assert "ativação detectada" not in caplog.text
     assert "frase que não deve aparecer" not in caplog.text
     assert modelo.mensagens == []
 
@@ -578,7 +594,6 @@ def test_audio_debug_registra_ativacao_sem_registrar_transcricao(tmp_path, caplo
     with caplog.at_level(logging.DEBUG, logger="iris.api"):
         resposta = _enviar_audio(cliente, _wav(), True)
     assert resposta.json()["ativada"] is True
-    assert "ativação detectada: sim" in caplog.text
     assert "palavra confidencial" not in caplog.text
 
 
