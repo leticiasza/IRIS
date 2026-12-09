@@ -44,7 +44,8 @@ ENV IRIS_WHISPER_MODELO=${IRIS_WHISPER_MODELO} \
     HF_HOME=/home/iris/.cache/huggingface \
     YOLO_CONFIG_DIR=/home/iris/.config
 
-USER 10001:10001
-VOLUME ["/data"]
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 EXPOSE 8000
 CMD ["python", "-m", "iris.api"]

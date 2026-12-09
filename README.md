@@ -148,8 +148,11 @@ embute os modelos Whisper e YOLO26n em `/app/modelos`; se trocar o Whisper,
 reconstrua a imagem com o mesmo valor no argumento de build e na variável de
 ambiente. O volume `/data` guarda somente o banco `iris.db`.
 
-O processo roda com UID/GID `10001`. Monte `/data` gravável por esse usuário; se
-a plataforma criar o volume com outro proprietário, ajuste a permissão/UID do
-volume para `10001:10001` antes de iniciar. A aplicação falha com mensagem clara
-se não conseguir gravar nele. O Dockerfile não recebe nem grava chaves durante o
-build; defina os segredos apenas como variáveis do serviço.
+Na Railway, crie o volume no painel e use como caminho de montagem o mesmo valor
+de `IRIS_DATA_DIR` (por padrão, `/data`). Configure `RAILWAY_RUN_UID=0` para o
+entrypoint iniciar como root, criar o diretório de dados se necessário, ajustar
+somente a propriedade desse diretório para `10001:10001` e iniciar a API como
+UID/GID `10001`. Se o processo já iniciar sem root, o entrypoint apenas executa
+a API. A aplicação falha com mensagem clara se não conseguir gravar no volume.
+O Dockerfile não recebe nem grava chaves durante o build; defina os segredos
+apenas como variáveis do serviço.
