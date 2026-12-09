@@ -156,6 +156,46 @@ def test_api_exige_token_igual_para_ausente_e_incorreto(tmp_path):
     assert vigia_ausente.status_code == 401
 
 
+def test_api_bloqueia_ip_apos_dez_falhas_de_token(tmp_path):
+    cliente, *_ = _cliente(tmp_path)
+    for _ in range(9):
+        assert cliente.post("/mensagem", json={"texto": "oi"}, headers={"Authorization": "Bearer errado"}).status_code == 401
+    bloqueada = cliente.post("/mensagem", json={"texto": "oi"}, headers={"Authorization": "Bearer errado"})
+    correta = cliente.post("/mensagem", json={"texto": "oi"}, headers=_headers())
+    assert bloqueada.status_code == correta.status_code == 429
+    assert bloqueada.json() == correta.json() == {"erro": "Muitas tentativas. Aguarde antes de tentar novamente."}
+
+
+def test_saude_fica_disponivel_enquanto_rotas_pesadas_aguardam_aquecimento(tmp_path):
+    iniciou = Event()
+    liberar = Event()
+
+    class TranscritorBloqueante:
+        def transcrever(self, audio, taxa):
+            iniciou.set()
+            liberar.wait(timeout=5)
+            return ""
+
+    cfg = Config(api_token="teste-seguro", pasta_dados=tmp_path, aquecer_modelos=True)
+    app = criar_app(
+        cfg,
+        modelo=ModeloFalso(),
+        descritor=DescritorFalso(),
+        detector=DetectorFalso(),
+        transcritor=TranscritorBloqueante(),
+        vigia=VigiaFalso(),
+    )
+    try:
+        with TestClient(app) as cliente:
+            assert cliente.get("/saude").status_code == 200
+            assert iniciou.wait(timeout=2)
+            resposta = cliente.post("/mensagem", json={"texto": "oi"}, headers=_headers())
+            assert resposta.status_code == 503
+            assert resposta.json() == {"erro": "Iniciando, tente de novo."}
+    finally:
+        liberar.set()
+
+
 def test_saude_e_pagina_web_nao_exigem_token(tmp_path):
     cliente, *_ = _cliente(tmp_path)
     assert cliente.get("/saude").json() == {"estado": "ok"}

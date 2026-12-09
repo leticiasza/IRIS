@@ -126,3 +126,30 @@ a "memória" é texto guardado localmente e enviado como contexto.
   esse conteúdo para melhorar seus produtos. Não envie dados sensíveis.
 - A IRIS não identifica pessoas pelo rosto.
 - A IRIS não substitui bengala, cão-guia, profissionais ou serviços de emergência.
+
+## Deploy em contêiner
+
+O contêiner usa Python 3.13, PyTorch CPU e um único worker. Como a conversa, o
+lock e o limite de tentativas ficam em memória, não aumente o número de workers
+nem de réplicas. `/saude` responde durante o aquecimento; as rotas com modelos
+retornam 503 até Whisper e YOLO estarem prontos.
+
+```sh
+docker build --build-arg IRIS_WHISPER_MODELO=base -t iris:local .
+docker run -p 8000:8000 -v iris-data:/data \
+  -e IRIS_API_TOKEN="$IRIS_API_TOKEN" -e GEMINI_API_KEY="$GEMINI_API_KEY" iris:local
+```
+
+Configure `PORT`, `IRIS_HOST`, `IRIS_API_TOKEN`, `GEMINI_API_KEY`,
+`IRIS_DATA_DIR=/data`, `IRIS_MODEL_DIR=/app/modelos`,
+`IRIS_WHISPER_MODELO=base` e `IRIS_CONFIAR_PROXY=0|1` no serviço. Ative a
+confiança em `X-Real-IP` somente atrás do proxy confiável da plataforma. O build
+embute os modelos Whisper e YOLO26n em `/app/modelos`; se trocar o Whisper,
+reconstrua a imagem com o mesmo valor no argumento de build e na variável de
+ambiente. O volume `/data` guarda somente o banco `iris.db`.
+
+O processo roda com UID/GID `10001`. Monte `/data` gravável por esse usuário; se
+a plataforma criar o volume com outro proprietário, ajuste a permissão/UID do
+volume para `10001:10001` antes de iniciar. A aplicação falha com mensagem clara
+se não conseguir gravar nele. O Dockerfile não recebe nem grava chaves durante o
+build; defina os segredos apenas como variáveis do serviço.

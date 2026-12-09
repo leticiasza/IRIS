@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 
 from iris.voice.transcritor import Transcritor
@@ -13,13 +15,14 @@ def para_float32(audio: np.ndarray) -> np.ndarray:
 class TranscritorLocal(Transcritor):
     """Reconhecimento de fala que roda no próprio computador, sem internet e sem cota."""
 
-    def __init__(self, nome_modelo: str = "small", idioma: str = "pt") -> None:
+    def __init__(self, nome_modelo: str = "small", idioma: str = "pt", pasta_modelos: Path | None = None) -> None:
         # Importado aqui para que o resto do projeto (e os testes) não carregue
         # a biblioteca pesada se ela não for usada.
         from faster_whisper import WhisperModel
 
         self._idioma = idioma
-        self._modelo = WhisperModel(nome_modelo, device="cpu", compute_type="int8")
+        opcoes = {"download_root": str(pasta_modelos)} if pasta_modelos is not None else {}
+        self._modelo = WhisperModel(nome_modelo, device="cpu", compute_type="int8", **opcoes)
 
     def transcrever(self, audio: np.ndarray, taxa: int) -> str:
         if taxa != TAXA_ESPERADA:

@@ -25,7 +25,7 @@ def criar_transcritor(cfg: Config, modelos: list[str]) -> Transcritor | None:
         print(f"[carregando transcrição local '{cfg.modelo_whisper}'...]")
         from iris.voice.transcritor_local import TranscritorLocal
 
-        local = TranscritorLocal(cfg.modelo_whisper)
+        local = TranscritorLocal(cfg.modelo_whisper, pasta_modelos=cfg.pasta_modelos / "whisper")
     except Exception as erro:
         print(f"[aviso] Transcrição local indisponível: {erro}")
         return gemini
@@ -69,7 +69,7 @@ def main() -> None:
     except Exception as erro:
         print(f"[aviso] Visão indisponível: {erro}")
 
-    detector_objetos = UltralyticsDetectorObjetos()
+    detector_objetos = UltralyticsDetectorObjetos(caminho_modelo=cfg.pasta_modelos / "yolo26n.pt")
 
     escuta = ParametrosEscuta(
         limiar=cfg.nivel_minimo_mic,

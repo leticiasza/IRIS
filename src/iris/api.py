@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
 import secrets
+import tempfile
 import time
 import unicodedata
 import wave
+from collections import OrderedDict, deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -49,12 +53,77 @@ PALAVRAS_ATIVACAO = {
 }
 logger = logging.getLogger(__name__)
 ETAPAS_LATENCIA = ("upload", "decode", "whisper", "gemini")
+MAX_FALHAS_TOKEN = 10
+JANELA_FALHAS_TOKEN = 60.0
+TEMPO_BLOQUEIO_TOKEN = 60.0
+MAX_IPS_TOKEN = 10_000
 
 
 def _marcar_tempo(request: Request, etapa: str, inicio: float) -> None:
     tempos = getattr(request.state, "tempos_servidor", None)
     if tempos is not None:
         tempos[etapa] += (time.perf_counter() - inicio) * 1000
+
+
+class _LimitadorToken:
+    """Bloqueio em memória com janela móvel e tamanho limitado por processo."""
+
+    def __init__(self, max_ips: int = MAX_IPS_TOKEN) -> None:
+        self._itens: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._max_ips = max_ips
+
+    def _limpar(self, agora: float) -> None:
+        while self._itens:
+            ip, item = next(iter(self._itens.items()))
+            prazo = item["bloqueado_ate"] or (item["falhas"][-1] + JANELA_FALHAS_TOKEN if item["falhas"] else 0.0)
+            if prazo > agora:
+                break
+            self._itens.pop(ip, None)
+        while len(self._itens) > self._max_ips:
+            self._itens.popitem(last=False)
+
+    def bloqueado(self, ip: str, agora: float) -> bool:
+        self._limpar(agora)
+        item = self._itens.get(ip)
+        if item is None:
+            return False
+        return item["bloqueado_ate"] > agora
+
+    def falha(self, ip: str, agora: float) -> bool:
+        self._limpar(agora)
+        item = self._itens.pop(ip, {"falhas": deque(), "bloqueado_ate": 0.0})
+        item["falhas"].append(agora)
+        bloqueou = len(item["falhas"]) >= MAX_FALHAS_TOKEN
+        if bloqueou:
+            item["falhas"].clear()
+            item["bloqueado_ate"] = agora + TEMPO_BLOQUEIO_TOKEN
+        self._itens[ip] = item
+        self._limpar(agora)
+        return bloqueou
+
+    def sucesso(self, ip: str) -> None:
+        self._itens.pop(ip, None)
+
+
+def _ip_cliente(request: Request, confiar_proxy: bool) -> str:
+    if confiar_proxy:
+        candidato = request.headers.get("x-real-ip", "").strip()
+        try:
+            return str(ipaddress.ip_address(candidato))
+        except ValueError:
+            pass
+    return request.client.host if request.client else "desconhecido"
+
+
+def _validar_pasta_dados(pasta: Path) -> None:
+    try:
+        pasta.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=pasta):
+            pass
+    except OSError as erro:
+        raise RuntimeError(
+            f"IRIS_DATA_DIR não pode ser gravado pelo usuário do contêiner: {pasta}"
+        ) from erro
 
 
 @dataclass
@@ -417,6 +486,7 @@ def criar_app(
     cfg = config or Config()
     if not cfg.api_token:
         raise RuntimeError("IRIS_API_TOKEN não configurado; a API não pode iniciar.")
+    _validar_pasta_dados(cfg.pasta_dados)
 
     if modelo is None or descritor is None or detector is None:
         from iris.core.gemini import ModeloGemini
@@ -433,9 +503,44 @@ def criar_app(
             cfg.gemini_api_key, modelos, montar_instrucao(memórias), cfg.timeout_segundos
         )
         descritor = descritor or DescritorGemini(cfg.gemini_api_key, modelos, cfg.timeout_segundos)
-        detector = detector or UltralyticsDetectorObjetos()
+        detector = detector or UltralyticsDetectorObjetos(caminho_modelo=cfg.pasta_modelos / "yolo26n.pt")
 
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    async def aquecer_modelos() -> None:
+        try:
+            if app.state.transcritor is None:
+                from iris.voice.transcritor_local import TranscritorLocal
+
+                app.state.transcritor = await asyncio.to_thread(
+                    TranscritorLocal,
+                    cfg.modelo_whisper,
+                    "pt",
+                    cfg.pasta_modelos / "whisper",
+                )
+            audio_silencioso = np.zeros(TAXA_AUDIO, dtype=np.float32)
+            imagem_silenciosa = np.zeros((640, 640, 3), dtype=np.uint8)
+            await asyncio.to_thread(app.state.transcritor.transcrever, audio_silencioso, TAXA_AUDIO)
+            await asyncio.to_thread(app.state.detector.detectar, imagem_silenciosa)
+            app.state.modelos_prontos = True
+            logger.info("Modelos locais aquecidos.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as erro:
+            app.state.erro_aquecimento = True
+            logger.error("Falha no aquecimento de modelos (%s).", type(erro).__name__)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if cfg.aquecer_modelos:
+            app.state.tarefa_aquecimento = asyncio.create_task(aquecer_modelos())
+        try:
+            yield
+        finally:
+            tarefa = app.state.tarefa_aquecimento
+            if tarefa and not tarefa.done():
+                tarefa.cancel()
+                await asyncio.gather(tarefa, return_exceptions=True)
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.modelo = modelo
     app.state.descritor = descritor
     app.state.detector = detector
@@ -443,6 +548,10 @@ def criar_app(
     app.state.vigia = vigia
     app.state.vigia_ultima_analise = None
     app.state.lock = asyncio.Lock()
+    app.state.modelos_prontos = not cfg.aquecer_modelos
+    app.state.erro_aquecimento = False
+    app.state.tarefa_aquecimento = None
+    limitador_token = _LimitadorToken()
 
     @app.middleware("http")
     async def evitar_cache_web(request: Request, call_next):
@@ -465,9 +574,16 @@ def criar_app(
                 )
         if request.url.path not in {"/saude", "/mensagem", "/ver", "/objetos", "/audio", "/novo"}:
             resposta.headers["Cache-Control"] = "no-cache"
+        resposta.headers["X-Content-Type-Options"] = "nosniff"
+        resposta.headers["X-Frame-Options"] = "DENY"
+        resposta.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         return resposta
 
     async def autenticar(request: Request) -> None:
+        ip = _ip_cliente(request, cfg.confiar_proxy)
+        agora = time.monotonic()
+        if limitador_token.bloqueado(ip, agora):
+            raise _erro(429, "Muitas tentativas. Aguarde antes de tentar novamente.")
         autorizacao = request.headers.get("authorization", "")
         partes = autorizacao.split(" ", 1)
         token = partes[1] if len(partes) == 2 and partes[0].lower() == "bearer" else ""
@@ -476,7 +592,15 @@ def criar_app(
         except (TypeError, UnicodeEncodeError):
             valido = False
         if not valido:
+            if limitador_token.falha(ip, agora):
+                raise _erro(429, "Muitas tentativas. Aguarde antes de tentar novamente.")
             raise _erro(401, MENSAGEM_TOKEN_INVALIDO)
+        limitador_token.sucesso(ip)
+
+    def exigir_modelos_prontos() -> None:
+        if not app.state.modelos_prontos:
+            mensagem = "Falha ao iniciar modelos. Verifique o deploy." if app.state.erro_aquecimento else "Iniciando, tente de novo."
+            raise _erro(503, mensagem)
 
     @app.exception_handler(HTTPException)
     async def resposta_erro(_request: Request, erro: HTTPException) -> JSONResponse:
@@ -489,6 +613,7 @@ def criar_app(
 
     @app.post("/mensagem", dependencies=[Depends(autenticar)])
     async def mensagem(payload: dict[str, Any], _request: Request) -> dict[str, str]:
+        exigir_modelos_prontos()
         texto = payload.get("texto")
         if not isinstance(texto, str) or not texto.strip():
             raise _erro(400, "Informe uma mensagem de texto.")
@@ -501,6 +626,7 @@ def criar_app(
 
     @app.post("/ver", dependencies=[Depends(autenticar)])
     async def ver(request: Request) -> dict[str, str]:
+        exigir_modelos_prontos()
         inicio = time.perf_counter()
         try:
             conteudo, pergunta = await _ler_formulario(request)
@@ -536,6 +662,7 @@ def criar_app(
 
     @app.post("/objetos", dependencies=[Depends(autenticar)])
     async def objetos(request: Request) -> dict[str, str]:
+        exigir_modelos_prontos()
         conteudo, _pergunta = await _ler_formulario(request)
         foto = _validar_foto(conteudo)
         async with app.state.lock:
@@ -550,6 +677,7 @@ def criar_app(
 
     @app.post("/vigia", dependencies=[Depends(autenticar)])
     async def vigia_rota(request: Request) -> dict[str, Any]:
+        exigir_modelos_prontos()
         if app.state.lock.locked():
             return {"ocupado": True}
         inicio = time.perf_counter()
@@ -598,6 +726,7 @@ def criar_app(
 
     @app.post("/audio", dependencies=[Depends(autenticar)])
     async def audio(request: Request) -> dict[str, Any]:
+        exigir_modelos_prontos()
         inicio = time.perf_counter()
         try:
             conteudo, ativacao = await _ler_formulario_audio(request)
@@ -699,7 +828,8 @@ if __name__ == "__main__":
     import uvicorn
 
     try:
-        aplicacao = criar_app()
+        config = Config()
+        aplicacao = criar_app(config)
     except (RuntimeError, ValueError) as erro:
         raise SystemExit(str(erro)) from None
-    uvicorn.run(aplicacao, host="127.0.0.1", port=8000)
+    uvicorn.run(aplicacao, host=config.host, port=config.port, workers=1)

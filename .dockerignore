@@ -1,0 +1,16 @@
+# Segredos e dados locais
+.env
+.env.*
+data/
+
+# Ambientes e histórico locais
+.venv/
+.git/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+# Testes e pesos locais (os modelos são baixados no build)
+tests/
+*.pt
+*.egg-info/
